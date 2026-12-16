@@ -10,9 +10,9 @@ from scanner import ScanError, detect_project
 from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, default_data_root,
                          empty_state, load_config, project_list, public_sync, remove_project, render,
                          render_requirements, render_weekly_report, safe, view)
-from sync_engine import (BackgroundSync, encode_pairing_code, import_remote_project, list_remote_projects,
-                         quick_connect, save_sync_config, sync_all, sync_config, sync_project, test_connection,
-                         updated_options)
+from sync_engine import (BackgroundSync, SyncClient, expire_session, import_remote_project, list_remote_projects,
+                         login, logout, save_sync_config, server_status, sync_all, sync_config, sync_project,
+                         test_connection, updated_options)
 
 STATIC = {
     "/": ("static/index.html", "text/html; charset=utf-8"),
@@ -63,6 +63,16 @@ class BaseHandler(BaseHTTPRequestHandler):
 
 
 class Handler(BaseHandler):
+    def log_message(self, fmt, *args):
+        # A status probe can include an operator-supplied URL in the query string.
+        if not getattr(self, "path", "").startswith("/api/sync/"):
+            super().log_message(fmt, *args)
+
+    def sync_reply(self, result, options=None):
+        if result.get("status") == 401 and options is not None:
+            expire_session(self.server.root, options)
+        self.reply(result, 200 if result["ok"] else result.get("status", 400))
+
     def saved(self, board, model):
         self.server.cloud.submit(board)
         self.reply(model)
@@ -85,6 +95,7 @@ class Handler(BaseHandler):
         if any(len(values) != 1 for values in query.values()):
             raise ValueError("查询参数不能重复。")
         project = query.get("project", [None])[0]
+        options = settings.get("sync", SYNC_DEFAULTS)
         if self.command == "GET":
             if route == "/api/auth/status":
                 return self.reply(dict(mode="local", authenticated=True))
@@ -102,8 +113,12 @@ class Handler(BaseHandler):
                 return self.reply(dict(project_list(settings), sync=public_sync(settings), port=settings["port"]))
             if route == "/api/sync/config":
                 return self.reply(sync_config(root, settings, project))
+            if route == "/api/sync/server-status":
+                return self.reply(server_status(query.get("serverUrl", [""])[0]))
+            if route == "/api/sync/devices":
+                return self.sync_reply(SyncClient(options).account("devices"), options)
             if route == "/api/sync/remote-projects":
-                return self.reply(list_remote_projects(settings.get("sync", SYNC_DEFAULTS)))
+                return self.sync_reply(list_remote_projects(options), options)
             if route == "/api/state":
                 if not settings["projects"] and project is None:
                     return self.reply(dict(view(empty_state()), empty=True, projectId=None, projectName=None,
@@ -126,19 +141,16 @@ class Handler(BaseHandler):
             body = json.loads(self.rfile.read(size).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象。")
-            if route == "/api/sync/pairing-code":
-                sync = settings.get("sync", SYNC_DEFAULTS)
-                try:
-                    code = encode_pairing_code(sync["serverUrl"], sync["token"])
-                except ValueError:
-                    return self.reply(dict(ok=False, error="请先保存有效的同步地址和访问令牌。"), 400)
-                return self.reply(dict(ok=True, code=code))
-            if route == "/api/sync/quick-connect":
-                if body.keys() - {"code", "deviceName", "importAll"}:
-                    raise ValueError("连接选项无效。")
-                result = quick_connect(root, body.get("code"), device_name=body.get("deviceName", ""),
-                                       import_all=body.get("importAll", True))
-                return self.reply(result, 200 if result["ok"] else 400)
+            if route in ("/api/sync/login", "/api/sync/setup"):
+                return self.sync_reply(login(root, body, setup=route == "/api/sync/setup"))
+            if route == "/api/sync/logout":
+                return self.reply(logout(root))
+            if route in ("/api/sync/password", "/api/sync/devices/revoke"):
+                action = route.removeprefix("/api/sync/")
+                fields = {"currentPassword", "newPassword"} if action == "password" else {"id"}
+                if body.keys() != fields:
+                    raise ValueError("账号请求参数无效。")
+                return self.sync_reply(SyncClient(options).account(action, body), options)
             if route == "/api/projects/detect":
                 if body.keys() != {"repoPath"}:
                     raise ValueError("请提供仓库路径。")
@@ -168,7 +180,7 @@ class Handler(BaseHandler):
             if route == "/api/sync/test":
                 return self.reply(test_connection(updated_options(settings, body.get("sync", body))))
             if route == "/api/sync/import":
-                return self.reply(import_remote_project(root, body.get("id", project)))
+                return self.sync_reply(import_remote_project(root, body.get("id", project)), options)
             if route == "/api/sync/now":
                 if body.keys() - {"all"} or type(body.get("all", False)) is not bool or (body.get("all") and project):
                     raise ValueError("请选择单个项目或全部项目。")

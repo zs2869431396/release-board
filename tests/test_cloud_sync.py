@@ -1,5 +1,5 @@
 """End-to-end sync tests. Each board, checkout and cloud store lives under one disposable root."""
-import base64
+import hashlib
 import io
 import json
 import os
@@ -21,42 +21,9 @@ import mcp_server
 import server
 import sync_server
 from state_store import Board, Locked, ROOT, load_config, normalize_config, write_json
-from sync_engine import (SyncClient, decode_pairing_code, encode_pairing_code, merge_project_state,
-                         quick_connect, scrub_project_payload, sync_project)
+from sync_engine import EXPIRED, SyncClient, login, merge_project_state, scrub_project_payload, sync_project
 from tests.test_release_board import facts
 from tests.test_v2 import git, make_repo
-
-
-class PairingCodeTests(unittest.TestCase):
-    def test_compact_pairing_roundtrip_and_scrubbing(self):
-        token = secrets.token_urlsafe()
-        url = "https://example.org:8443/board"
-        code = encode_pairing_code(" " + url + "// ", token)
-        self.assertRegex(code, r"^rb-sync://[A-Za-z0-9_-]+$")
-        raw = base64.urlsafe_b64decode(code.removeprefix("rb-sync://") + "==")
-        self.assertEqual(raw, json.dumps(dict(v=1, u=url, t=token), separators=(",", ":")).encode())
-        self.assertEqual(decode_pairing_code(code), dict(serverUrl=url, token=token))
-        clean = scrub_project_payload(dict(entries={"work": dict(note="连接码 " + code)}))
-        self.assertNotIn(code, json.dumps(clean))
-
-    def test_missing_or_malformed_pairing_fields(self):
-        token = secrets.token_urlsafe()
-        url = "http://localhost:8080"
-        invalid = [(u, token) for u in (None, 1, "", "file:///x", "https://", "https://a:b@example.org",
-                                         url + "?x", url + "#test", "https://bad port", "http://x:65536")]
-        invalid += [(url, t) for t in (None, 1, "", " " * 16, token[:15], token + "\r\nX")]
-        values = [[], None, {}, dict(v=2, u=url, t=token), dict(v=True, u=url, t=token)]
-        for u, t in invalid:
-            with self.assertRaises(ValueError):
-                encode_pairing_code(u, t)
-            values.append(dict(v=1, u=u, t=t))
-        codes = [None, 1, "", url, "rb-sync://", "rb-sync://_", "rb-sync://$!", "rb-sync://AA",
-                 encode_pairing_code(url, token) + "="]
-        for value in values:
-            codes.append("rb-sync://" + base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("="))
-        for code in codes:
-            with self.assertRaisesRegex(ValueError, "^连接码格式无效，请重新从已配置的电脑复制。$"):
-                decode_pairing_code(code)
 
 
 class MergeTests(unittest.TestCase):
@@ -127,12 +94,14 @@ class MergeTests(unittest.TestCase):
 
     def test_config_defaults_and_weak_server_token(self):
         defaults = normalize_config({"projects": []})["sync"]
-        self.assertEqual(defaults, dict(enabled=False, deviceId="", deviceName="", token="", serverUrl="", timeoutSeconds=10))
+        self.assertEqual(defaults, dict(enabled=False, deviceId="", deviceName="", username="", token="",
+                                        serverUrl="", timeoutSeconds=10))
         with tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-") as tmp:
-            for token in ("", secrets.token_hex(5)):
-                with self.assertRaises(ValueError):
-                    sync_server.create_server(port=0, data_dir=tmp, token=token)
+            with self.assertRaises(ValueError):
+                sync_server.create_server(port=0, data_dir=tmp, token=secrets.token_hex(5))
             self.assertEqual(list(Path(tmp).iterdir()), [])
+            with sync_server.create_server(port=0, data_dir=tmp, token=""):
+                self.assertTrue((Path(tmp) / "auth.json").is_file())
 
 
 class CloudTests(unittest.TestCase):
@@ -141,6 +110,8 @@ class CloudTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.cloud = self.root / "cloud"
+        self.enterContext(patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN=""))
+        self.credentials = dict(username="Board.Owner", password=secrets.token_urlsafe())
         self.token = secrets.token_urlsafe()
         self.remote = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.cloud, token=self.token,
                                                           cookie_secure=False))
@@ -190,63 +161,141 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(board_cli.main([*args, "--json"], board=board), 0)
         return json.loads(out.getvalue())
 
-    def test_quick_connect_preserves_registered_and_retained_projects(self):
+    def test_login_preserves_registered_and_retained_projects(self):
         board = self.device("local")
         board.create_requirement(dict(title="本机编辑"))
-        original = board.path.read_bytes()
         retained = board.root / "data" / "retained" / "state.json"
         retained.parent.mkdir()
         retained.write_bytes(b"untouched")
+        self.request("/api/auth/setup", self.credentials)
         for key in ("demo", "private", "retained", "new"):
             self.remote.store.create(dict(id=key, name=key))
-        code = encode_pairing_code(self.url, self.token)
-        result = quick_connect(board.root, code, device_name="  书房  ")
-        self.assertEqual(result, dict(ok=True, projectCount=4, importedCount=1, deviceName="书房", serverUrl=self.url))
+        body = dict(self.credentials, serverUrl=self.url, deviceName="  书房  ")
+        result = login(board.root, body)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["imported"], 1)
         current = load_config(board.root)
+        self.assertEqual(current["sync"]["deviceName"], "书房")
         self.assertEqual(current["projects"][:2], board.settings["projects"])
         self.assertEqual(current["sync"]["deviceId"], "local")
         self.assertEqual(current["defaultProjectId"], "demo")
         self.assertTrue(Board(board.root, project="new").sync_enabled)
-        self.assertEqual(quick_connect(board.root, code)["importedCount"], 0)
-        self.assertEqual(board.path.read_bytes(), original)
+        self.assertEqual(login(board.root, body)["imported"], 0)
+        self.assertEqual(board.read()["requirements"][0]["title"], "本机编辑")
         self.assertEqual(retained.read_bytes(), b"untouched")
 
-    def test_quick_connect_rejects_errors_without_changing_config(self):
+    def test_default_login_and_switch_server_never_reuses_previous_opt_ins(self):
         board = self.device("local")
-        original = (board.root / "config.json").read_bytes()
-        for code in ("invalid", encode_pairing_code(self.url, self.token + "bad")):
-            result = quick_connect(board.root, code)
-            self.assertFalse(result["ok"])
-            self.assertNotIn(self.token, result["error"])
-            self.assertEqual((board.root / "config.json").read_bytes(), original)
+        board.create_requirement(dict(title="仅允许原服务器查看"))
+        initial = board.path.read_bytes()
+        self.request("/api/auth/setup", self.credentials)
+        second = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.root / "elsewhere"))
+        url = "http://%s:%d" % second.server_address
+        self.request("/api/auth/setup", self.credentials, target=second)
+        local = self.start(server.create_server(board, port=0))
+        with patch("state_store.ROOT", self.root):
+            write_json(self.root / "defaults.json", dict(defaultServerUrl=url))
+            result = self.request("/api/sync/login", self.credentials, target=local)
+        self.assertEqual(result["sync"]["serverUrl"], url)
+        self.assertEqual(result["results"], [])
+        self.assertFalse(Board(board.root).sync_enabled)
+        self.assertFalse(second.store.projects())
+        self.assertEqual(board.path.read_bytes(), initial)
+        self.assertNotIn("defaultServerUrl", load_config(board.root)["sync"])
 
-    def test_local_pairing_api_first_run_import_and_no_credential_logs(self):
-        source = self.start(server.create_server(self.device("old"), port=0))
-        new = self.root / "new"
-        new.mkdir()
-        target = self.start(server.create_server(root=new, port=0))
-        self.request("/api/sync/pairing-code", {}, target=target, status=400)
-        project = self.remote.store.create(dict(id="demo", name="示例"))
-        self.remote.store.edit(project, "POST", "/api/requirements/create", dict(title="记录"))
-        for body in ({}, dict(code=1), dict(code="bad"), dict(code="bad", importAll=1)):
-            self.request("/api/sync/quick-connect", body, target=target, status=400)
-        self.assertFalse((new / "config.json").exists())
+    def test_probe_and_login_do_not_forward_saved_credentials_or_follow_redirects(self):
+        from urllib.error import HTTPError
+        board = self.device("local")
+        local = self.start(server.create_server(board, port=0))
+        with patch("sync_engine.build_opener") as opener:
+            http = opener.return_value.open
+            http.side_effect = HTTPError(self.url, 302, "redirect", {"Location": "https://example.org"}, None)
+            result = self.request("/api/sync/server-status?serverUrl=example.org", target=local)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["serverUrl"], "https://example.org")
+            self.assertNotIn("Authorization", http.call_args.args[0].headers)
+            result = login(board.root, dict(self.credentials, serverUrl="example.org"))
+            self.assertFalse(result["ok"])
+            self.assertNotIn("Authorization", http.call_args.args[0].headers)
+            self.assertNotIn(self.token.encode(), http.call_args.args[0].data)
+            self.assertIsNone(opener.call_args.args[0].redirect_request())
+        self.assertEqual(load_config(board.root)["sync"]["token"], self.token)
+
+    def test_failed_login_never_changes_saved_settings_or_logs_secrets(self):
+        board = self.device("local")
+        local = self.start(server.create_server(board, port=0))
+        original = (board.root / "config.json").read_bytes()
+        self.request("/api/auth/setup", self.credentials)
         with redirect_stderr(io.StringIO()) as log:
-            issued = self.request("/api/sync/pairing-code", {}, target=source)
-            self.assertTrue(issued["ok"])
-            code = issued["code"]
-            self.assertEqual(decode_pairing_code(code), dict(serverUrl=self.url, token=self.token))
-            result = self.request("/api/sync/quick-connect", dict(code=code, importAll=False), target=target)
-            self.assertEqual(result, dict(ok=True, projectCount=1, importedCount=0, serverUrl=self.url,
-                                          deviceName=socket.gethostname()))
-            self.assertTrue(self.request("/api/state", target=target)["empty"])
-            result = self.request("/api/sync/quick-connect", dict(code=code, deviceName="新电脑"), target=target)
-            self.assertEqual(result, dict(ok=True, projectCount=1, importedCount=1, serverUrl=self.url,
-                                          deviceName="新电脑"))
-            self.assertEqual(self.request("/api/state", target=target)["requirements"][0]["title"], "记录")
-        self.assertNotIn(code, log.getvalue())
+            for change, status in ((dict(password=""), 400), (dict(password=secrets.token_hex()), 401),
+                                   (dict(importAll=1), 400), (dict(serverUrl="file:///bad"), 400)):
+                body = {**self.credentials, "serverUrl": self.url, **change}
+                result = self.request("/api/sync/login", body, target=local, status=status)
+                self.assertNotIn(self.token, str(result))
+                self.assertNotIn(body["password"] or self.credentials["password"], str(result))
+                self.assertEqual((board.root / "config.json").read_bytes(), original)
+            for route in ("config", "test"):
+                self.request("/api/sync/" + route, dict(serverUrl="https://example.org"), target=local, status=400)
+        self.assertNotIn(self.credentials["password"], log.getvalue())
         self.assertNotIn(self.token, log.getvalue())
-        self.assertTrue(load_config(new)["sync"]["enabled"])
+
+    def test_desktop_setup_login_password_revoke_relogin_and_logout(self):
+        first, second = self.root / "first", self.root / "second"
+        a, b = (self.start(server.create_server(root=path, port=0)) for path in (first, second))
+        body = dict(self.credentials, serverUrl=self.url)
+        probe = "/api/sync/server-status?serverUrl=" + self.url
+        self.assertEqual(self.request(probe, target=a), dict(ok=True, setupRequired=True, serverUrl=self.url))
+        result = self.request("/api/sync/setup", dict(body, deviceName="Office"), target=a)
+        self.assertFalse(self.request(probe, target=b)["setupRequired"])
+        self.assertTrue(result["sync"]["authenticated"])
+        self.assertEqual(result["sync"]["username"], body["username"])
+        self.assertNotIn(body["password"], (first / "config.json").read_text())
+        self.request("/api/sync/setup", body, target=b, status=409)
+        self.assertFalse((second / "config.json").exists())
+        self.request("/api/projects/add", dict(repoPath="", id="demo", name="示例", syncEnabled=True), target=a)
+        Board(first).create_requirement(dict(title="来自第一台"))
+        self.assertTrue(self.request("/api/sync/now", dict(all=True), target=a)["ok"])
+        result = self.request("/api/sync/login", dict(body, importAll=False), target=b)
+        self.assertEqual(result["imported"], 0)
+        self.assertEqual(result["sync"]["deviceName"], socket.gethostname())
+        result = self.request("/api/sync/login", dict(body, deviceName="Home"), target=b)
+        self.assertEqual(result["imported"], 1)
+        self.assertTrue(result["results"][0]["ok"])
+        self.assertEqual(Board(second).read()["requirements"][0]["title"], "来自第一台")
+        Board(second).update_requirement("REQ-001", dict(note="来自第二台"))
+        self.push(Board(second), Board(first))
+        self.assertEqual(Board(first).read()["requirements"][0]["note"], "来自第二台")
+        devices = self.request("/api/sync/devices", target=a)["devices"]
+        self.assertEqual({(d["deviceName"], d["current"]) for d in devices}, {("Office", True), ("Home", False)})
+        self.request("/api/sync/config", dict(sync=dict(deviceName="办公室")), target=a)
+        devices = self.request("/api/sync/devices", target=a)["devices"]
+        self.assertEqual(next(d["deviceName"] for d in devices if d["current"]), "办公室")
+        self.assertIn("办公室", str(self.request("/api/sync/devices", target=b)))
+        device = next(d for d in devices if not d["current"])
+        self.request("/api/sync/devices/revoke", dict(id=device["id"]), target=a)
+        self.assertEqual(sync_project(Board(second))["error"], EXPIRED)
+        self.assertEqual(Board(second).read()["lastSyncError"], EXPIRED)
+        self.assertTrue(self.request("/api/sync/config", target=b)["sync"]["expired"])
+        self.request("/api/sync/login", body, target=b)
+        self.assertIsNone(Board(second).read()["lastSyncError"])
+        new = secrets.token_hex()
+        self.request("/api/sync/password", dict(currentPassword=body["password"], newPassword=new), target=a)
+        self.assertEqual(len(self.request("/api/sync/devices", target=a)["devices"]), 1)
+        self.request("/api/sync/devices", target=b, status=401)
+        self.request("/api/sync/login", body, target=b, status=401)
+        self.request("/api/sync/login", dict(body, password=new), target=b)
+        session = load_config(first)["sync"]["token"]
+        self.assertNotIn(session, str(self.request("/api/sync/config", target=a)))
+        original = Board(first).path.read_bytes()
+        self.request("/api/sync/logout", {}, target=a)
+        self.assertEqual(original, Board(first).path.read_bytes())
+        sync = load_config(first)["sync"]
+        self.assertEqual((sync["username"], sync["token"], sync["enabled"]), ("", "", False))
+        self.request("/api/projects", headers={"Authorization": "Bearer " + session}, status=401)
+        self.assertEqual(len(self.request("/api/sync/devices", target=b)["devices"]), 1)
+        with patch.object(SyncClient, "_request", return_value=dict(ok=False, error="offline")):
+            self.assertTrue(self.request("/api/sync/logout", {}, target=b)["ok"])
+        self.assertFalse(load_config(second)["sync"]["token"])
 
     def test_mcp_paths_and_local_only_routes(self):
         board = self.device("with spaces")
@@ -265,8 +314,7 @@ class CloudTests(unittest.TestCase):
         self.assertIn(info["command"], info["prompt"])
         self.assertIn("release-board", info["prompt"])
         self.assertNotIn(self.token, json.dumps(info))
-        for path, body in (("/api/mcp-info", None), ("/api/sync/pairing-code", {}),
-                           ("/api/sync/quick-connect", {"code": "invalid"})):
+        for path, body in (("/api/mcp-info", None), ("/api/sync/login", {}), ("/api/sync/setup", {})):
             self.request(path, body, target=local, headers={"Origin": "https://example.org"}, status=403)
             self.request(path, body, headers=self.auth, status=404)
 
@@ -350,7 +398,7 @@ class CloudTests(unittest.TestCase):
         c = self.root / "C"
         c.mkdir()
         local = self.start(server.create_server(root=c, port=0))
-        self.request("/api/sync/config", dict(sync=self.options), target=local)
+        self.request("/api/sync/setup", dict(self.credentials, serverUrl=self.url), target=local)
         remote = self.request("/api/sync/remote-projects", target=local)["projects"][0]
         self.assertEqual(remote["id"], "demo")
         self.assertEqual(len(remote["devices"]), 2)
@@ -387,11 +435,11 @@ class CloudTests(unittest.TestCase):
         for path in ("/api/sync/config", "/api/config", "/api/state"):
             response = self.request(path, target=local)
             sync = response["sync"]
-            self.assertTrue(sync["hasToken"])
-            self.assertEqual(sync["tokenPreview"], "****" + self.token[-4:])
+            self.assertNotIn("tokenPreview", sync)
+            self.assertNotIn("hasToken", sync)
             self.assertNotIn(self.token, json.dumps(response))
             self.assertNotIn("token", sync)
-        for changes in (dict(token=""), dict(timeoutSeconds=3)):
+        for changes in (dict(deviceName="Desk"), dict(timeoutSeconds=3)):
             self.request("/api/sync/config", dict(sync=changes), target=local)
             self.assertEqual(load_config(a.root)["sync"]["token"], self.token)
         config = (a.root / "config.json").read_bytes()
@@ -541,11 +589,11 @@ class CloudTests(unittest.TestCase):
         self.assertFalse((self.cloud / "demo").exists())
         bad = SyncClient(dict(self.options, token=secrets.token_urlsafe())).test_connection()
         self.assertFalse(bad["ok"])
-        self.assertIn("401", bad["error"])
+        self.assertEqual(bad["error"], EXPIRED)
 
     def test_cookie_login_origin_protection_expiry_logout_and_rate_limit(self):
         self.assertFalse(self.request("/api/auth/status")["authenticated"])
-        _, headers = self.request("/api/auth/login", dict(token=self.token), raw=True)
+        _, headers = self.request("/api/auth/setup", self.credentials, raw=True)
         cookie = headers["Set-Cookie"]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Lax", cookie)
@@ -574,13 +622,124 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(self.request("/api/sync/projects", headers=self.auth)["projects"][0]["requirementCount"], 0)
         _, logout = self.request("/api/auth/logout", {}, headers=origin, raw=True)
         self.assertIn("Max-Age=0", logout["Set-Cookie"])
-        _, secure = self.request("/api/auth/login", dict(token=self.token), headers={"X-Forwarded-Proto": "https"}, raw=True)
+        _, secure = self.request("/api/auth/login", self.credentials, headers={"X-Forwarded-Proto": "https"}, raw=True)
         self.assertIn("Secure", secure["Set-Cookie"])
         with patch("sync_server.time.time", return_value=10**10):
             self.assertFalse(self.request("/api/auth/status", headers=session)["authenticated"])
         for _ in range(10):
-            self.request("/api/auth/login", dict(token=secrets.token_urlsafe()), status=401)
-        self.request("/api/auth/login", dict(token=self.token), status=429)
+            self.request("/api/auth/login", dict(self.credentials, password=secrets.token_urlsafe()), status=401)
+        self.request("/api/auth/login", self.credentials, status=429)
+
+    def test_owner_setup_hash_restart_bootstrap_and_optional_legacy_access(self):
+        path = self.cloud / "auth.json"
+        initial = dict(mode="cloud", setupRequired=True, authenticated=False, username=None)
+        self.assertEqual(self.request("/api/auth/status"), initial)
+        for bad in ({"username": "a"}, {"username": "x" * 41}, {"username": "unsafe/dir"},
+                    {"username": "新用户"}, {"password": "tiny"}, {"password": "x" * 129}):
+            self.request("/api/auth/setup", {**self.credentials, **bad}, status=400)
+        self.assertEqual(self.request("/api/auth/status"), initial)
+        for headers in ({"Origin": "https://example.org"}, {"Sec-Fetch-Site": "cross-site"}):
+            self.request("/api/auth/setup", self.credentials, status=403, headers=headers)
+        body = dict(self.credentials, username="  Board.Owner  ")
+        raw, headers = self.request("/api/auth/setup", body, headers={"Origin": self.url}, raw=True)
+        self.assertEqual(json.loads(raw), dict(ok=True, authenticated=True, username="Board.Owner"))
+        self.assertIn("Max-Age=2592000", headers["Set-Cookie"])
+        session = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        self.request("/api/auth/setup", self.credentials, status=409)
+        data = json.loads(path.read_text())
+        self.assertNotIn(body["password"], str(data))
+        self.assertNotIn(self.token, str(data))
+        salt = bytes.fromhex(data["user"]["salt"])
+        self.assertEqual(len(salt), 16)
+        expected = hashlib.pbkdf2_hmac("sha256", body["password"].encode(), salt, 200_000)
+        self.assertEqual(data["user"]["passwordHash"], expected.hex())
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        self.request("/api/auth/login", dict(token=self.token), status=400)
+        with patch.dict(os.environ, ADMIN_USERNAME="Another", ADMIN_PASSWORD=secrets.token_hex()):
+            restarted = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.cloud))
+            boot = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.root / "bootstrap"))
+            self.request("/api/projects", headers=self.auth, status=401, target=restarted)
+            self.request("/api/auth/setup", body, status=409, target=boot)
+            result = self.request("/api/auth/login", dict(username="another", password=os.environ["ADMIN_PASSWORD"]),
+                                  target=boot)
+            self.assertEqual(result["username"], "Another")
+        self.assertEqual(self.request("/api/auth/status", headers=session, target=restarted),
+                         dict(initial, setupRequired=False, authenticated=True, username="Board.Owner"))
+        self.request("/api/auth/login", dict(self.credentials, username="board.owner"), target=restarted)
+        self.request("/api/auth/devices", headers=self.auth, status=403)
+        self.request("/api/auth/logout", {}, headers=dict(session, Origin=self.url))
+        self.request("/api/projects", headers=session, status=401, target=restarted)
+
+    def test_setup_is_atomic_and_rate_limited(self):
+        def attempt(i):
+            with closing(HTTPConnection(*self.remote.server_address, timeout=12)) as conn:
+                conn.request("POST", "/api/auth/setup", json.dumps(dict(self.credentials, username=f"Owner{i}")),
+                             {"Content-Type": "application/json"})
+                return conn.getresponse().status
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertCountEqual(list(executor.map(attempt, range(2))), [200, 409])
+        for _ in range(9):
+            self.request("/api/auth/setup", self.credentials, status=409)
+        self.request("/api/auth/setup", self.credentials, status=429)
+        with patch("sync_server.time.monotonic", return_value=10**10):
+            self.request("/api/auth/setup", self.credentials, status=409)
+
+    def test_device_rotation_hash_expiry_and_sensitive_payloads(self):
+        body = dict(self.credentials, deviceId="desktop", deviceName="Desktop", issueToken=True)
+        first = self.request("/api/auth/setup", body)["token"]
+        second = self.request("/api/auth/login", body)["token"]
+        auth = {"Authorization": "Bearer " + second}
+        self.assertNotEqual(first, second)
+        self.request("/api/sync/projects", headers={"Authorization": "Bearer " + first}, status=401)
+        other = self.request("/api/auth/login", dict(body, deviceId="other"))["token"]
+        store = json.loads((self.cloud / "auth.json").read_text())
+        self.assertNotIn(second, str(store))
+        self.assertNotIn(other, str(store))
+        session = store["sessions"][0]
+        self.assertEqual(session["expiresAt"] - session["createdAt"], 90 * 86400)
+        self.assertEqual(session["tokenHash"], hashlib.sha256(second.encode()).hexdigest())
+        self.request("/api/sync/project/demo", dict(deviceId="other"), headers=auth, status=403)
+        project = dict(entries={"branch": dict(note=second, summary="mentions " + other)})
+        shared = self.request("/api/sync/project/demo", project, headers=auth)
+        for sensitive in (second, other):
+            self.assertNotIn(sensitive, str(shared))
+            self.assertNotIn(sensitive, (self.cloud / "demo" / "state.json").read_text())
+        with patch("sync_server.time.time", return_value=session["createdAt"] + 60):
+            devices = self.request("/api/auth/devices", headers=auth)["devices"]
+            self.assertEqual(devices[0]["lastSeenAt"], session["createdAt"] + 60)
+            self.assertNotIn("tokenHash", str(devices))
+            self.assertNotIn("browser", str(devices))
+        with patch("sync_server.time.time", return_value=session["expiresAt"]):
+            self.request("/api/sync/projects", headers=auth, status=401)
+        self.request("/api/auth/logout", {}, headers=auth)
+        self.request("/api/auth/devices", headers=auth, status=401)
+
+    def test_cookie_password_change_and_name_only_cloud_projects(self):
+        _, headers = self.request("/api/auth/setup", self.credentials, raw=True)
+        session = {"Cookie": headers["Set-Cookie"].split(";")[0], "Origin": self.url}
+        masked = dict(self.credentials, issueToken=True)
+        raw, old = self.request("/api/auth/login", masked, raw=True)
+        other = {"Authorization": "Bearer " + json.loads(raw)["token"]}
+        for name, slug in ((" Release Board! ", "release-board"), ("需求中心", "project"),
+                           ("另一个项目", "project-2"), ("CON", "project-con")):
+            project = self.request("/api/projects", dict(name=name), headers=session)["project"]
+            self.assertEqual((project["id"], project["name"]), (slug, name.strip()))
+        self.request("/api/projects", dict(name="   "), headers=session, status=400)
+        self.request("/api/auth/password", {}, status=401)
+        change = dict(currentPassword=self.credentials["password"], newPassword=secrets.token_hex())
+        self.request("/api/auth/password", dict(change, currentPassword=secrets.token_hex()), headers=session, status=400)
+        self.request("/api/auth/password", dict(change, newPassword="short"), headers=session, status=400)
+        self.request("/api/auth/password", change, headers=dict(session, Origin="null"), status=403)
+        _, changed = self.request("/api/auth/password", change, headers=session, raw=True)
+        fresh = {"Cookie": changed["Set-Cookie"].split(";")[0]}
+        self.assertEqual(self.request("/api/auth/devices", headers=fresh)["devices"], [])
+        for stale in (session, other, {"Cookie": old["Set-Cookie"].split(";")[0]}):
+            self.request("/api/projects", headers=stale, status=401)
+        with patch("sync_server.time.time", return_value=10**10):
+            self.request("/api/projects", headers=fresh, status=401)
+        self.request("/api/auth/login", self.credentials, status=401)
+        self.request("/api/auth/login", dict(self.credentials, password=change["newPassword"]))
 
     def test_concurrent_browser_creations_update_index_and_do_not_reuse_ids(self):
         self.request("/api/projects", dict(id="demo"), headers=self.auth)

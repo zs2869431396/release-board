@@ -105,8 +105,8 @@ window.smoke = (() => {
     layout,
     async welcome() {
       await until(() => shown("#onboarding") && !one("main").inert);
-      check(has("#welcome","发布看板") && has("#quickConnect","一键连上并导入云端项目") &&
-        value("#firstDeviceName") && shown("#firstProject") && one("#pairingCode").type==="password",
+      check(has("#welcome","发布看板") && has("#connectSubmit","登录并同步") &&
+        shown("#connectFields [name=username]") && shown("#firstProject") && one("#connectFields [name=password]").type==="password",
         "Missing welcome panel");
       check(!shown(".sidebar") && !shown("#tools") && !shown(".app-titlebar"), "Unexpected browser chrome");
       check(document.documentElement.dataset.theme === "light","Default theme should be light");

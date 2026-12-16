@@ -11,6 +11,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import sync_server
+from sync_engine import SyncClient, login
 from state_store import ROOT, Board, load_config, write_json
 
 
@@ -44,7 +45,7 @@ class WindowsInstallTests(unittest.TestCase):
     def test_package_manifest_and_private_file_exclusion(self):
         # Even unexpected files inside the public directories must stay out.
         shutil.copyfile(ROOT / "scripts/build_package.ps1", self.source / "scripts/build_package.ps1")
-        for name in ("config.json", "data/a/state.json", "cloud-data/projects.json", "edge-profile/cache",
+        for name in ("config.json", "defaults.json", "auth.json", "data/a/state.json", "cloud-data/projects.json", "edge-profile/cache",
                      "deploy/.env", "static/private.txt", "static/file.lock", "assets/__pycache__/temp.pyc"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,11 +72,17 @@ class WindowsInstallTests(unittest.TestCase):
         url = "http://%s:%d" % cloud.server_address
         project = cloud.store.create(dict(id="demo", name="演示项目"))
         cloud.store.edit(project, "POST", "/api/requirements/create", dict(title="已有的云端需求"))
-        out = self.install("-DeviceName", "TestPC", "-SyncUrl", url, "-SyncToken", self.secret, "-AutoImport")
+        self.install("-DeviceName", "TestPC")
+        credentials = dict(username="Demo", password=secrets.token_urlsafe(), serverUrl=url)
+        self.assertTrue(login(self.target, credentials, setup=True)["ok"])
+        out = self.install("-AutoImport")
         self.assertIn(b"mcp_server.py", out)
         config = load_config(self.target)
         self.assertEqual(config["sync"]["deviceName"], "TestPC")
-        self.assertTrue(config["sync"]["enabled"] and config["sync"]["token"] == self.secret)
+        self.assertTrue(config["sync"]["enabled"])
+        self.assertEqual(config["sync"]["username"], credentials["username"])
+        self.assertNotIn(config["sync"]["token"].encode(), out)
+        self.assertNotIn(credentials["password"].encode(), out)
         self.assertEqual(config["defaultProjectId"], "demo")
         board = Board(self.target)
         self.assertEqual(board.config["repoPath"], "")
@@ -102,7 +109,8 @@ class WindowsInstallTests(unittest.TestCase):
         self.assertEqual(board.path.read_bytes(), state)
         self.assertEqual(profile.read_bytes(), b"existing")
         original = (self.target / "config.json").read_bytes()
-        self.install("-SyncToken", self.secret + "x", "-AutoImport", success=False)
+        self.assertTrue(SyncClient(current["sync"]).account("logout", {})["ok"])
+        self.install("-AutoImport", success=False)
         self.assertEqual((self.target / "config.json").read_bytes(), original)
 
     def test_offline_default_and_preferred_portable_interpreter(self):

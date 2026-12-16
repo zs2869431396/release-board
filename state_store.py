@@ -35,7 +35,7 @@ REQ_FIELDS = {"title": 200, "requester": 100, "description": 4000, "status": 16,
 MILESTONES = {"doing": "startedAt", "testing": "testingAt", "done": "doneAt"}
 SESSION_FIELDS = ("agent", "sessionTitle", "sessionId")
 DOC_FIELDS = ("obsidianMemoPath", "obsidianRequirementsPath")
-SYNC_DEFAULTS = dict(enabled=False, serverUrl="", token="", deviceId="", deviceName="", timeoutSeconds=10)
+SYNC_DEFAULTS = dict(enabled=False, serverUrl="", username="", token="", deviceId="", deviceName="", timeoutSeconds=10)
 
 
 class Busy(Exception):
@@ -97,31 +97,57 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def normalize_server_url(value):
+    if not isinstance(value, str) or re.search(r"[\x00-\x1f\ud800-\udfff]", value):
+        raise ValueError("服务器地址无效。")
+    value = value.strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        value = "https://" + value
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or "?" in value or "#" in value or url.port == 0 or re.search(r"[\s\\]", value)
+                or url.netloc.endswith(":") or "%" in url.netloc):
+            raise ValueError
+    except ValueError:
+        raise ValueError("请输入不含凭据、查询参数和片段的服务器地址。") from None
+    if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("请使用 HTTPS 服务器地址。")
+    return url._replace(netloc=url.netloc.lower(), path=url.path.rstrip("/")).geturl()
+
+
+def default_server_url():
+    """Personal builds may supply a public endpoint next to the application, never in user data."""
+    try:
+        defaults = json.loads((ROOT / "defaults.json").read_text(encoding="utf-8-sig"))
+        return normalize_server_url(defaults.get("defaultServerUrl", "")) if isinstance(defaults, dict) else ""
+    except (OSError, ValueError, RecursionError):
+        return ""
+
+
 def normalize_sync(options):
     if not isinstance(options, dict) or options.keys() - SYNC_DEFAULTS.keys():
         raise ValueError("同步配置字段无效。")
     sync = {**SYNC_DEFAULTS, **options}
     if type(sync["enabled"]) is not bool or type(sync["timeoutSeconds"]) is not int or sync["timeoutSeconds"] < 1:
         raise ValueError("enabled 必须为布尔值，timeoutSeconds 必须为正整数。")
-    for key in ("serverUrl", "token", "deviceId", "deviceName"):
+    for key in ("username", "token", "deviceId", "deviceName"):
         value = sync[key]
         if not isinstance(value, str) or re.search(r"[\x00-\x1f\ud800-\udfff]", value):
             raise ValueError("同步设置需要有效文本。")
         sync[key] = value.strip()
-    sync["serverUrl"] = sync["serverUrl"].rstrip("/")
-    if sync["serverUrl"]:
-        url = urlsplit(sync["serverUrl"])
-        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
-                or url.query or url.fragment or url.port == 0 or re.search(r"[\s\\]", sync["serverUrl"])):
-            raise ValueError("同步地址须为不含凭据和查询参数的 HTTP(S) 地址。")
+    sync["serverUrl"] = normalize_server_url(sync["serverUrl"])
     return sync
 
 
 def public_sync(settings, project=None, state=None):
-    sync = dict(settings.get("sync", SYNC_DEFAULTS))
+    sync = {**SYNC_DEFAULTS, **settings.get("sync", {})}
     token = sync.pop("token")
-    return dict(sync, deviceName=sync["deviceName"] or socket.gethostname(), hasToken=bool(token),
-                tokenPreview=("****" + (token[-4:] if len(token) > 4 else "")) if token else "",
+    return dict(sync, deviceName=sync["deviceName"] or socket.gethostname(), defaultServerUrl=default_server_url(),
+                authenticated=bool(sync["enabled"] and token and sync["username"]),
+                expired=bool(sync["username"] and not token),
                 projectSyncEnabled=bool(project and project["syncEnabled"]),
                 lastSyncedAt=(state or {}).get("lastSyncedAt"), lastSyncError=(state or {}).get("lastSyncError"))
 
@@ -775,7 +801,7 @@ def find_requirement(state, req_id):
 def safe(value):
     """Plain one-line text for chat and Markdown. Do not export credentials or embeds."""
     text = " ".join(str(value or "").split())
-    if re.search(r"(?i)(?:rb-sync://\S+|bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
+    if re.search(r"(?i)(?:rbdev_[A-Za-z0-9_-]{43}|rb-sync://\S+|bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
                  r"|(?:sk|gh[pousr]|github[_]pat)[_-][\w-]{12,}|(?:AK|AS)IA[A-Z0-9]{12,}"
                  r"|://[^\s/]+:[^\s/]+@|BEGIN .*PRIVATE\s+KEY)", text):
         return "（已隐藏敏感内容）"

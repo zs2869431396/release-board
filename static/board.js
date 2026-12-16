@@ -31,6 +31,7 @@ const glyph = {
   sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
   moon: 'M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z',
   branch: 'M6 4v12m0-2c0-5 11 0 11-7M9 19a3 3 0 1 1-6 0 3 3 0 0 1 6 0M20 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  user:"M19 21v-2a5 5 0 0 0-5-5h-4a5 5 0 0 0-5 5v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0",
   users: 'M3 21v-2c0-5 13-5 13 0v2M13 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0M17 4a3.5 3.5 0 0 1 0 7m1 4q4 1 4 6',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6',
   merge: 'M6 4v13m0-10c0 6 12 0 12 10M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
@@ -56,7 +57,7 @@ const drafts=new Map();
 let catalog, model, page="overview", selected=null, saving=0, polling=false, switching=false;
 const refreshing=new Set();
 const activeProject=()=>catalog?.projects.find(p=>p.id===model?.projectId);
-let cloud=false;
+let cloud=false, cloudUsername="", setupRequired=false;
 const snapshotsOnly=()=>cloud || activeProject()?.repoPath==="";
 const shortTime=value=>value?.slice(5,16).replace("T"," ")||"";
 const hasAzure=()=>model.azureEnabled??Boolean(model.azure);
@@ -89,7 +90,7 @@ async function api(path, payload) {
   const value = response.headers.get("Content-Type")?.includes("application/json")
     ? await response.json() : await response.text();
   if (response.status===404 && path==="auth/status") return {mode:"local"};
-  if (response.status===401 && path!=="auth/login") showLogin();
+  if (cloud && response.status===401 && path!=="auth/login") showLogin();
   if (!response.ok) throw Object.assign(new Error(value.error || `请求失败 (${response.status})`),{status:response.status});
   return value;
 }
@@ -117,8 +118,15 @@ function setupDesktop() {
   if (typeof desktop.isMaximized==="function") Promise.resolve(desktop.isMaximized()).then(setMaximized).catch(report);
 }
 
-function showLogin() {
+function showLogin(setup=false) {
   cloud=true;
+  cloudUsername="";
+  setupRequired=setup;
+  $("loginForm").reset();
+  $("loginHeading").textContent=setup?"创建你的云端账号":"登录 Release Board";
+  $("loginNameLabel").textContent=setup?"账号名":"账号";
+  $("loginButton").textContent=setup?"创建并登录":"登录";
+  setCredentials($("loginUsername"),$("loginPassword"),$("loginConfirm"),setup);
   $("titlebar").hidden=true;
   document.body.classList.add("starting");
   $("login").hidden=false;
@@ -134,8 +142,9 @@ function showLogin() {
   $("reqForm").reset();
   $("search").value="";
   $("content").replaceChildren();
-  $("loginToken").value="";
-  $("loginToken").focus();
+  $("loginUsername").focus();
+  $("cloudUsername").textContent="";
+  menu(false);
 }
 
 async function loadBoard() {
@@ -144,28 +153,41 @@ async function loadBoard() {
   document.body.classList.remove("starting");
 }
 
+function setCredentials(name,password,confirmation,setup) {
+  name.placeholder=setup?"2–40 位，字母、数字或 _ . -":"输入账号";
+  password.placeholder=setup?"6–128 个字符":"输入密码";
+  password.autocomplete=setup?"new-password":"current-password";
+  confirmation.closest("label").hidden=!setup;
+  confirmation.required=setup;
+  password.value=confirmation.value="";
+}
+
 $("loginForm").onsubmit=async event=>{
   event.preventDefault();
   $("loginError").hidden=true;
   $("loginButton").disabled=true;
   try {
-    await api("auth/login",{token:$("loginToken").value.trim()});
-    $("loginToken").value="";
+    const password=$("loginPassword").value;
+    if (setupRequired && password!==$("loginConfirm").value) throw new Error("两次输入的密码不一致。");
+    const session=await api(setupRequired?"auth/setup":"auth/login",{username:$("loginUsername").value.trim(),password});
+    cloudUsername=session.username;
+    $("loginForm").reset();
     await loadBoard();
   } catch (error) {
+    if (error.status===409) showLogin();
     $("loginError").hidden=false;
-    $("loginError").textContent=error.status===429?"登录尝试过多，请稍后再试。":
-      error.status===401?"访问令牌无效，请检查后重试。":"登录失败，请检查网络和服务器设置。";
-    $("loginToken").select();
+    $("loginError").textContent=error instanceof TypeError?"无法连接服务器，请稍后再试。":error.message;
+    $("loginPassword").select();
   } finally { $("loginButton").disabled=false }
 };
-$("logout").onclick=$("emptyLogout").onclick=async()=>{
+async function cloudLogout() {
   try {
     await reqWrites;
     await api("auth/logout",{});
     showLogin();
   } catch (error) { report(error) }
-};
+}
+$("logout").onclick=$("emptyLogout").onclick=cloudLogout;
 
 function menu(open) {
   $("menu").setAttribute("aria-expanded",String(open));
@@ -183,7 +205,12 @@ function renderProjects() {
   const picker=$("projectSelect");
   document.body.classList.toggle("cloud",cloud);
   $("browseProject").hidden=cloud || !desktop?.pickDirectory;
-  $("addProject").hidden=$("syncSettings").hidden=$("welcomeLocal").hidden=cloud;
+  $("syncSettings").hidden=$("welcomeLocal").hidden=cloud;
+  $("accountSettings").hidden=$("cloudUsername").hidden=!cloud;
+  if (cloud) {
+    $("cloudUsername").textContent=$("emptyAccount").querySelector("span").textContent=cloudUsername;
+    $("addProject").title="新建项目";
+  }
   $("logout").hidden=$("welcomeCloud").hidden=document.querySelector(".cloudBadge").hidden=!cloud;
   picker.replaceChildren(...catalog.projects.map(p=>new Option(p.name,p.id)));
   const firstRun=catalog.projects.length===0;
@@ -192,7 +219,7 @@ function renderProjects() {
   if (firstRun) {
     document.title="Release Board · 发布看板";
     if (!cloud) {
-      $("firstDeviceName").value=model.sync.deviceName;
+      renderWelcome();
       renderSyncStatus();
     }
     $("content").replaceChildren();
@@ -764,23 +791,24 @@ async function poll() {
     if (!model) {
       const status=await api("auth/status");
       cloud=status.mode==="cloud";
-      if (cloud && !status.authenticated) return showLogin();
+      if (cloud && !status.authenticated) return showLogin(status.setupRequired);
+      cloudUsername=status.username||"";
       setupDesktop();
       await loadBoard();
       return;
     }
     const health=await api("health");
     if (busy()) return;
-    const tokens=health.projectTokens;
-    if (health.defaultProjectId!==catalog.defaultProjectId || Object.keys(tokens).length!==catalog.projects.length ||
-        catalog.projects.some(p=>!Object.hasOwn(tokens,p.id))) {
+    const versions=health.projectTokens;
+    if (health.defaultProjectId!==catalog.defaultProjectId || Object.keys(versions).length!==catalog.projects.length ||
+        catalog.projects.some(p=>!Object.hasOwn(versions,p.id))) {
       const projects=await api("projects");
       if (busy()) return;
       await switchProject(id,projects);
       if (busy()) return;
     }
     if (!id) return;
-    if (tokens[id]!==model.versionToken) {
+    if (versions[id]!==model.versionToken) {
       const next=await projectApi("state");
       if (!busy() && accept(next)) toast("检测到外部更新，已自动刷新");
     } else if ($("stamp").dataset.offline) {
@@ -927,26 +955,128 @@ document.addEventListener("keydown",event=>{
   if (event.key==="Escape"&&selected&&!document.querySelector("dialog[open]")) select(null);
 });
 
+const syncForm=$("syncForm"), syncDialog=$("syncDialog");
+const projectSwitches=()=>$("syncProjects").querySelectorAll("input");
+const accountApi=(path,body)=>api((cloud?"auth/":"sync/")+path,body);
+const host=url=>new URL(url).host;
+let syncBusy=false, syncDirty=false;
+
 function renderSyncStatus() {
-  const {enabled,projectSyncEnabled,lastSyncedAt,lastSyncError}=model.sync||{};
-  const active=enabled&&projectSyncEnabled;
+  const {authenticated,username,enabled,expired,projectSyncEnabled,lastSyncedAt,lastSyncError}=model.sync||{};
+  const active=enabled && projectSyncEnabled;
   const status=$("syncStatus");
   const synced=active && lastSyncedAt;
-  const error=active && lastSyncError;
+  const error=expired?"登录已失效，请重新登录":active && lastSyncError;
   const stamp=shortTime(lastSyncedAt);
   const today=new Date(lastSyncedAt).toDateString()===new Date().toDateString();
   status.className=error?"warn":synced?"ok":"";
-  status.textContent=error?"同步异常":synced?"已同步 "+(today?stamp.slice(6):stamp.slice(0,5)):"仅本地";
-  $("titleSync").querySelector(".dot").className="dot "+status.className;
-  $("titleSyncLabel").textContent=error?"同步异常":synced?"云同步正常":"仅本地";
-  $("titleSync").title=$("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"云同步设置");
+  status.textContent=expired?"登录已失效":error?"同步异常":synced?"已同步 "+(today?stamp.slice(6):stamp.slice(0,5)):"仅本地";
+  $("titleSync").querySelector(".dot").className="dot "+(authenticated&&!error?"ok":status.className);
+  $("titleSyncLabel").textContent=error?status.textContent:authenticated?"已登录 · "+username:synced?"已同步":"仅本地";
+  $("titleSync").title=$("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"账号与同步");
 }
 
-const syncForm=$("syncForm"), syncDialog=$("syncDialog");
-const projectSwitches=()=>$("syncProjects").querySelectorAll("input");
-const syncOptions=()=>({enabled:$("syncEnabled").checked,deviceName:$("deviceName").value.trim(),
-  serverUrl:$("serverUrl").value.trim(),token:$("syncToken").value.trim()});
-let syncBusy=false, syncDirty=false;
+function credentialForm(prefix) {
+  const form=$(prefix+"Form"), fields=$(prefix+"Fields"), mode=$(prefix+"Mode");
+  fields.append($("credentialTemplate").content.cloneNode(true));
+  const {serverUrl,username,password,confirmation}=form.elements;
+  const hint=fields.querySelector(".serverHint");
+  const welcome=prefix==="connect";
+  const submit=welcome?$("connectSubmit").querySelector("span"):$("syncLogin");
+  let setup=false;
+  function changeMode(create) {
+    setup=create;
+    setCredentials(username,password,confirmation,create);
+    mode.textContent=create?"已有账号？返回登录":"首次使用该服务器？创建新账号";
+    submit.textContent=create?"创建并登录":"登录并同步";
+    if (welcome) {
+      form.querySelector("h2 span").textContent=create?"创建你的云端账号":"登录账号，多设备自动同步";
+      $("connectError").hidden=true;
+    } else {
+      $("syncHeading").querySelector("span").textContent=create?"创建你的云端账号":"账号与同步";
+      syncMessage();
+    }
+  }
+  mode.onclick=()=>changeMode(!setup);
+  hint.querySelector("button").onclick=()=>{
+    hint.hidden=true;
+    serverUrl.closest("label").hidden=false;
+    serverUrl.select();
+  };
+  serverUrl.oninput=()=>{ password.value=confirmation.value="" };
+  return {
+    fill(sync) {
+      changeMode(false);
+      username.value=sync.username;
+      serverUrl.value=sync.serverUrl||sync.defaultServerUrl;
+      hint.hidden=!sync.defaultServerUrl;
+      serverUrl.closest("label").hidden=!hint.hidden;
+      if (!hint.hidden) hint.querySelector("span").textContent="服务器："+host(serverUrl.value);
+    },
+    clear() { password.value=confirmation.value="" },
+    async submit() {
+      if (setup && confirmation.value!==password.value) throw new Error("两次输入的密码不一致。");
+      const data={serverUrl:serverUrl.value.trim(),username:username.value.trim(),password:password.value,
+        deviceName:welcome?model.sync.deviceName:$("deviceName").value.trim(),importAll:welcome};
+      try {
+        const result=await api(setup?"sync/setup":"sync/login",data);
+        password.value=confirmation.value="";
+        await switchProject(model.projectId,await api("projects"));
+        if (model.projectId) accept(await projectApi("state"));
+        else {
+          model=await api("state");
+          renderProjects();
+        }
+        const issue=result.warning||result.results?.find(row=>!row.ok)?.error;
+        const message=issue || (result.imported?("已登录，导入 "+result.imported+" 个项目"):"已登录");
+        if (welcome) toast(message,!!issue);
+        else {
+          fillSync(await syncConfig());
+          syncMessage(message,!!issue);
+        }
+      } catch (error) {
+        if (error.status===409 && setup) changeMode(false);
+        throw error;
+      }
+    }
+  };
+}
+const welcomeCredentials=credentialForm("connect"), dialogCredentials=credentialForm("sync");
+
+function renderWelcome() {
+  const {sync}=model;
+  $("connectForm").hidden=sync.authenticated;
+  $("connectedWelcome").hidden=!sync.authenticated;
+  $("connectedName").textContent=sync.username;
+  welcomeCredentials.fill(sync);
+  if (sync.expired) {
+    $("connectError").textContent="登录已失效，请重新登录";
+    $("connectError").hidden=false;
+  }
+}
+
+$("connectForm").onsubmit=async event=>{
+  event.preventDefault();
+  if (cloud || saving) return;
+  const error=$("connectError");
+  error.hidden=true;
+  saving++;
+  $("welcomeLocal").inert=true;
+  $("connectSubmit").disabled=true;
+  const label=$("connectSubmit").querySelector("span"), original=label.textContent;
+  label.textContent="正在连接…";
+  try {
+    await welcomeCredentials.submit();
+  } catch (err) {
+    error.textContent=err instanceof TypeError?"无法连接，请检查网络后重试。":err.message;
+    error.hidden=false;
+  } finally {
+    saving--;
+    $("welcomeLocal").inert=false;
+    $("connectSubmit").disabled=false;
+    if (label.textContent==="正在连接…") label.textContent=original;
+  }
+};
 
 function syncMessage(text="",error=false) {
   $("syncMessage").textContent=text;
@@ -958,38 +1088,47 @@ async function syncAction(message,work) {
   if (syncBusy) return;
   syncBusy=true;
   syncMessage(message);
-  for (const control of syncForm.elements) control.disabled=true;
+  syncForm.inert=true;
   try {
     await work();
   } catch (error) {
+    if (!cloud && error.status===401 && model.sync.authenticated) fillSync(await syncConfig());
     syncMessage(error instanceof TypeError?"无法连接，请检查网络后重试。":error.message,true);
   } finally {
     syncBusy=false;
-    for (const control of syncForm.elements) control.disabled=false;
+    syncForm.inert=false;
   }
 }
 
 function privacyLabels() {
   for (const input of projectSwitches()) {
     const label=input.previousElementSibling;
-    const active=$("syncEnabled").checked && input.checked;
-    label.textContent=active?"已开启云同步":"仅本地，不上传";
-    label.classList.toggle("ok",active);
+    label.textContent=input.checked?"已开启云同步":"仅本地，不上传";
+    label.classList.toggle("ok",input.checked);
   }
 }
 
-function fillSync({sync,projects}) {
+function fillSync({sync,projects=[]}) {
   syncDirty=false;
+  const signed=cloud||sync.authenticated;
+  const name=cloud?cloudUsername:sync.username;
+  $("syncHeading").querySelector("span").textContent=cloud?"账号与安全":"账号与同步";
+  $("syncFields").hidden=$("syncFields").disabled=$("dialogLogin").hidden=$("syncLogin").disabled=signed;
+  $("accountHeader").hidden=$("devicesPanel").hidden=!signed;
+  $("deviceLabel").hidden=$("syncActions").hidden=cloud;
+  $("projectSettings").hidden=$("importPanel").hidden=$("syncNow").hidden=$("saveSync").hidden=cloud||!signed;
+  $("accountName").textContent=name;
+  $("accountAvatar").textContent=name.slice(0,1).toUpperCase();
+  $("accountHost").textContent=cloud?location.host:signed?host(sync.serverUrl):"";
+  $("devicesPanel").open=$("importPanel").open=false;
+  $("devices").replaceChildren();
+  $("remoteProjects").replaceChildren();
+  if (cloud) return;
   model.sync=sync;
   renderSyncStatus();
-  $("syncEnabled").checked=sync.enabled;
+  if (!model.projectId) renderWelcome();
+  if (!signed) dialogCredentials.fill(sync);
   $("deviceName").value=sync.deviceName;
-  $("serverUrl").value=sync.serverUrl;
-  $("syncToken").value="";
-  $("copyPairing").hidden=!(sync.serverUrl && sync.hasToken);
-  $("syncCode").value="";
-  $("pairingPanel").open=false;
-  $("syncToken").placeholder=sync.hasToken?"已保存（留空保持不变）":"输入访问令牌";
   $("syncProjects").innerHTML=projects.map(project=>`<label class="timer projectToggle">
     <strong>${e(project.name)}</strong><small></small>
     <input value="${e(project.id)}" type="checkbox" role="switch" ${project.syncEnabled?"checked":""}><span></span>
@@ -1002,32 +1141,28 @@ function syncConfig(body) {
 }
 
 async function openSync() {
-  if (cloud || !model || switching || syncBusy || syncDialog.open) return;
+  if (!model || switching || syncBusy || syncDialog.open) return;
   try {
     const project=model.projectId;
-    const settings=await syncConfig();
+    const settings=cloud?{}:await syncConfig();
     if (project!==model?.projectId || syncDialog.open) return;
     fillSync(settings);
-    const error=settings.sync.projectSyncEnabled && settings.sync.enabled && settings.sync.lastSyncError;
+    const sync=settings.sync;
+    const error=sync?.expired?"登录已失效，请重新登录":sync?.projectSyncEnabled && sync.enabled && sync.lastSyncError;
     syncMessage(error||"",true);
-    $("importPanel").open=false;
-    $("remoteProjects").replaceChildren();
     syncDialog.showModal();
+    if (cloud) $("devicesPanel").open=true;
   } catch (error) {report(error)}
 }
 
 async function remoteProjects() {
   const list=$("remoteProjects");
-  if (syncDirty || !model.sync.enabled) {
-    list.textContent="请先启用云同步并保存设置。";
+  if (syncDirty) {
+    list.textContent="请先保存设置。";
     return;
   }
   list.textContent="正在读取云端项目…";
   const result=await api("sync/remote-projects");
-  if (!result.ok) {
-    list.textContent=result.error;
-    return;
-  }
   const existing=new Set(catalog.projects.map(p=>p.id));
   list.innerHTML=result.projects.map(p=>`<div class="remoteRow">
     <strong>${e(p.name||p.id)}</strong><span>${e(p.requirementCount??0)} 条需求</span>
@@ -1035,104 +1170,110 @@ async function remoteProjects() {
     </div>`).join("")||"云端暂无项目。";
 }
 
-async function connectWithCode(input,device) {
-  const code=input.value.trim();
-  if (!code) throw new Error("请粘贴换机连接码。");
-  const result=await api("sync/quick-connect",{code,deviceName:device.value.trim()});
-  input.value="";
-  const current=model.projectId;
-  await switchProject(current,await api("projects"));
-  if (current===model.projectId) {
-    if (current) accept(await projectApi("state"));
-    else {
-      model=await api("state");
-      renderProjects();
-    }
-  }
-  syncDialog.close();
-  toast(`已连上云端，导入 ${result.importedCount} 个项目`);
+async function devices() {
+  const list=$("devices");
+  list.textContent="正在读取设备…";
+  const data=await accountApi("devices");
+  list.innerHTML=data.devices.map(d=>`<div class="remoteRow">
+    ${icon("screen")}<strong>${e(d.deviceName)}</strong>
+    <time>最近使用 ${e(new Date(d.lastSeenAt*1000).toLocaleDateString())}</time>
+    ${d.current?'<small class="ok">当前设备</small>':`<button type="button" data-revoke="${e(d.id)}">移除</button>`}
+    </div>`).join("")||"还没有已连接的桌面设备。";
 }
 
-$("connectForm").onsubmit=async event=>{
-  event.preventDefault();
-  if (cloud || $("quickConnect").disabled) return;
-  const controls=$("welcomeLocal").querySelectorAll("input,button");
-  const error=$("connectError");
-  error.hidden=true;
-  saving++;
-  controls.forEach(control=>control.disabled=true);
-  const label=$("quickConnect").querySelector("span");
-  const original=label.textContent;
-  label.textContent="正在连接并导入…";
-  try {
-    await connectWithCode($("pairingCode"),$("firstDeviceName"));
-  } catch (err) {
-    error.textContent=err instanceof TypeError?"无法连接，请检查网络后重试。":err.message;
-    error.hidden=false;
-  } finally {
-    saving--;
-    controls.forEach(control=>control.disabled=false);
-    label.textContent=original;
-  }
+$("devicesPanel").ontoggle=()=>{
+  if ($("devicesPanel").open) syncAction("",devices);
 };
-
-function copySetting(path,field,message) {
-  if (cloud) return;
-  syncAction("",async()=>{
-    const result=await api(path,field==="code"?{}:undefined);
-    try {
-      await navigator.clipboard.writeText(result[field]);
-    } catch {
-      throw new Error("无法复制，请允许看板访问剪贴板后重试。");
-    }
-    toast(message);
+$("devices").onclick=event=>{
+  const id=event.target.closest("[data-revoke]")?.dataset.revoke;
+  if (!id || !window.confirm("移除后，这台设备需要重新登录才能同步。确定移除？")) return;
+  syncAction("正在移除…",async()=>{
+    await accountApi("devices/revoke",{id});
+    await devices();
+    syncMessage("已移除设备。");
   });
-}
+};
+$("signOut").onclick=()=>{
+  if (cloud) return cloudLogout();
+  syncAction("正在退出…",async()=>{
+    await accountApi("logout",{});
+    fillSync(await syncConfig());
+    syncMessage("已退出登录，本机项目和记录均已保留。");
+  });
+};
 
-$("copyPairing").onclick=()=>copySetting("sync/pairing-code","code","已复制连接码，去新电脑粘贴即可");
-$("copyMcp").onclick=()=>copySetting("mcp-info","prompt","已复制 AI 接入指令，粘贴到 T3 Code / Codex / Claude 即可自动配置");
-$("pairSync").onclick=()=>{
-  if (!cloud) syncAction("正在连接并导入…",()=>connectWithCode($("syncCode"),$("deviceName")));
+const passwordDialog=$("passwordDialog");
+$("changePassword").onclick=()=>{
+  $("passwordError").hidden=true;
+  $("passwordUsername").value=$("accountName").textContent;
+  passwordDialog.showModal();
 };
-$("syncCode").onkeydown=event=>{
-  if (event.key==="Enter" && !event.isComposing) {
-    event.preventDefault();
-    $("pairSync").click();
+$("closePassword").onclick=()=>passwordDialog.close();
+passwordDialog.onclose=()=>$("passwordForm").reset();
+$("passwordForm").onsubmit=async event=>{
+  event.preventDefault();
+  const error=$("passwordError"), submit=$("savePassword");
+  error.hidden=true;
+  submit.disabled=true;
+  try {
+    const newPassword=$("newPassword").value;
+    if (newPassword!==$("newConfirm").value) throw new Error("两次输入的新密码不一致。");
+    await accountApi("password",{currentPassword:$("currentPassword").value,newPassword});
+    passwordDialog.close();
+    if ($("devicesPanel").open) await syncAction("",devices);
+    syncMessage("密码已修改。其他设备需重新登录。");
+  } catch (err) {
+    if (!cloud && err.status===401) {
+      passwordDialog.close();
+      fillSync(await syncConfig());
+      syncMessage(err.message,true);
+    } else {
+      error.textContent=err instanceof TypeError?"无法连接，请稍后重试。":err.message;
+      error.hidden=false;
+    }
+  } finally { submit.disabled=false }
+};
+
+$("copyMcp").onclick=()=>syncAction("",async()=>{
+  const result=await api("mcp-info");
+  try {
+    await navigator.clipboard.writeText(result.prompt);
+  } catch {
+    throw new Error("无法复制，请允许看板访问剪贴板后重试。");
   }
-};
-$("titleSync").onclick=$("firstSync").onclick=$("syncSettings").onclick=openSync;
+  toast("已复制 AI 接入指令，粘贴到 T3 Code / Codex / Claude 即可自动配置");
+});
+$("accountSettings").onclick=$("emptyAccount").onclick=openSync;
+$("titleSync").onclick=$("openAccount").onclick=$("syncSettings").onclick=openSync;
 $("closeSync").onclick=()=>syncDialog.close();
 syncDialog.oncancel=event=>{ if (syncBusy) event.preventDefault() };
 syncDialog.onclose=()=>{
-  $("syncToken").value=$("syncCode").value="";
+  dialogCredentials.clear();
   if (syncDialog.contains($("toast"))) document.body.append($("toast"));
 };
 syncForm.oninput=event=>{
   syncMessage();
-  if (event.target===$("syncCode")) return;
+  if (cloud || !model.sync.authenticated) return;
   syncDirty=true;
   privacyLabels();
   if ($("importPanel").open) $("remoteProjects").textContent="请先保存设置。";
 };
-$("testSync").onclick=()=>syncAction("正在测试连接…",async()=>{
-  const result=await api("sync/test",{sync:syncOptions()});
-  syncMessage(result.ok?`连接成功，云端共有 ${result.projectCount} 个项目。`:result.error,!result.ok);
-});
 syncForm.onsubmit=event=>{
   event.preventDefault();
+  if (cloud) return;
+  if (!model.sync.authenticated) return syncAction("正在登录…",dialogCredentials.submit);
   syncAction("正在保存…",async()=>{
     const projects=Array.from(projectSwitches(),input=>({id:input.value,syncEnabled:input.checked}));
-    fillSync(await syncConfig({sync:syncOptions(),projects}));
+    fillSync(await syncConfig({sync:{deviceName:$("deviceName").value.trim()},projects}));
     syncMessage("已保存设置。");
-    if ($("importPanel").open) await remoteProjects();
   });
 };
 $("syncNow").onclick=()=>syncAction("正在同步已开启的项目…",async()=>{
   if (syncDirty) throw new Error("请先保存设置，再同步。");
-  if (!model.sync.enabled || !Array.from(projectSwitches()).some(input=>input.checked))
-    throw new Error("请先启用云同步并选择项目。");
+  if (!Array.from(projectSwitches()).some(input=>input.checked)) throw new Error("请先选择要同步的项目。");
   const result=await api("sync/now",{all:true});
   if (model.projectId) accept(await projectApi("state"));
+  fillSync(await syncConfig());
   const failure=result.results?.find(row=>!row.ok);
   syncMessage(result.ok?"已完成同步。":result.error||failure?.error||"部分项目未能同步。",!result.ok);
 });
@@ -1143,26 +1284,27 @@ $("remoteProjects").onclick=event=>{
   const id=event.target.closest("[data-import]")?.dataset.import;
   if (!id || syncDirty) return;
   syncAction("正在导入…",async()=>{
-    const result=await api("sync/import",{projectId:id});
-    if (!result.ok) throw new Error(result.error);
+    await api("sync/import",{projectId:id});
     await switchProject(id,await api("projects"));
     fillSync(await syncConfig());
     syncMessage("已导入到本机，可在项目列表中切换。");
-    await remoteProjects();
   });
 };
 
 const projectDialog=$("projectDialog"), projectForm=$("projectForm");
 $("projectSelect").onchange=event=>switchProject(event.target.value).catch(report);
 function openProject() {
-  if (cloud || projectDialog.open) return;
+  if (projectDialog.open) return;
   projectForm.reset();
+  $("projectHeading").textContent=$("saveProject").textContent=cloud?"新建项目":"添加项目";
+  for (const field of projectForm.querySelectorAll("[data-local] input")) field.disabled=cloud;
   $("projectAlias").hidden=true;
   $("projectError").hidden=true;
   const current=activeProject();
-  $("deleteProject").hidden=!current || current.id===catalog.defaultProjectId;
+  $("deleteProject").hidden=cloud || !current || current.id===catalog.defaultProjectId;
   $("deleteProject").title=current?"移除「"+current.name+"」":"";
   projectDialog.showModal();
+  if (cloud) projectForm.elements.name.focus();
 }
 
 async function pickProject(event) {
@@ -1184,7 +1326,7 @@ async function pickProject(event) {
     $("projectError").hidden=false;
   } finally { button.disabled=false }
 }
-$("addProject").onclick=openProject;
+$("addProject").onclick=$("firstCloudProject").onclick=openProject;
 $("firstProject").onclick=$("browseProject").onclick=pickProject;
 $("cancelProject").onclick=$("closeProject").onclick=()=>projectDialog.close();
 projectDialog.oncancel=event=>{if ($("saveProject").disabled) event.preventDefault()};
@@ -1193,7 +1335,7 @@ async function manageProject(action) {
   if ($("saveProject").disabled) return;
   const fields=projectForm.elements;
   const values=Object.fromEntries(new FormData(projectForm));
-  const repoPath=values.repoPath.trim().replace(/^"(.+)"$/,"$1");
+  const repoPath=(values.repoPath||"").trim().replace(/^"(.+)"$/,"$1");
   if (action==="delete" && !window.confirm(`从看板移除「${activeProject().name}」？本机文件和历史记录都会保留。`)) return;
   if (action==="detect" && !$("repoPath").reportValidity()) return;
   $("projectError").hidden=true;
@@ -1209,7 +1351,10 @@ async function manageProject(action) {
       return;
     }
     let id;
-    if (action==="add") {
+    if (cloud) {
+      const created=await api("projects",{name:values.name.trim()});
+      id=created.project.id;
+    } else if (action==="add") {
       const added=await api("projects/add",{
         ...(values.id?{id:values.id}:{}),
         syncEnabled:fields.syncEnabled.checked,
@@ -1225,12 +1370,12 @@ async function manageProject(action) {
     toast(id?"已添加项目":"已移除项目，历史记录已保留");
   } catch (error) {
     $("projectError").hidden=false;
-    if (action==="add" && error.message.includes("ID")) {
+    if (!cloud && action==="add" && error.message.includes("ID")) {
       $("projectAlias").hidden=false;
       $("projectError").textContent="原代号不可用，请换一个代号创建空白看板。已有记录会保留。";
     } else $("projectError").textContent=error.message;
   } finally {
-    for (const control of fields) control.disabled=false;
+    for (const control of fields) control.disabled=cloud && !!control.closest("[data-local]");
     $("detectProject").textContent="自动探测";
   }
 }

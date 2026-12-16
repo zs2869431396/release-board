@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import secrets
 import struct
 import subprocess
 import tempfile
@@ -492,6 +493,13 @@ class StoreTests(Fixture):
         for status in ("todo","paused","done"):
             state["requirements"][-1]["status"] = status
             self.assertIsNone(progress()["suggestedStatus"])
+
+    def test_device_credentials_are_redacted_in_exports(self):
+        value = "rbdev_" + secrets.token_urlsafe(32)
+        self.board.create_requirement(dict(title="记录", note="粘贴的内容 " + value))
+        self.assertIn(value, self.board.read()["requirements"][0]["note"])
+        self.assertNotIn(value, self.board.requirements_doc.read_text(encoding="utf-8"))
+        self.assertNotIn(value, self.http_client()("/api/export-requirements").decode())
 
     def test_requirement_markdown_scrubbing_and_atomic_failure(self):
         target = self.board.requirements_doc

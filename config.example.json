@@ -4,6 +4,7 @@
   "sync": {
     "enabled": false,
     "serverUrl": "",
+    "username": "",
     "token": "",
     "deviceId": "",
     "deviceName": "",

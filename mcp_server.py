@@ -141,7 +141,7 @@ def dispatch(request, *, root=None):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
-                      capabilities={"tools": {}}, serverInfo=dict(name="release-board", version="2.0.0"))
+                      capabilities={"tools": {}}, serverInfo=dict(name="release-board", version="2.1.0"))
     elif method == "ping":
         result = {}
     elif method == "tools/list":

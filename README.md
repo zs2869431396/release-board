@@ -1,4 +1,4 @@
-# Release Board · 发布看板
+# Release Board · 发布看板 v2.1.0
 
 **把需求、AI 会话、Git 分支和待发布的改动放在一起。** Release Board 是一款本地运行的桌面伴侣，也提供通用的 stdio MCP 服务。你可以在编辑器里交接一项工作，回到看板查看它在哪条分支、是否已进测试，还有什么需要在上线前确认。
 
@@ -10,7 +10,7 @@
 
 1. 双击 **`Release-Board-Setup.exe`**，按中文向导为当前用户安装。使用默认位置或选择专用空目录。安装包内置 Electron 43.2.0 和官方 Python 3.12.10（Windows x64），无需系统 Python。
 2. 保持勾选 **立即打开 Release Board** 并点 **完成**。以后可从桌面或开始菜单打开。
-3. 已有同步记录时，从原电脑的 **云同步设置** 复制换机连接码，在新电脑粘贴，点 **一键连上并导入云端项目**。也可以直接点 **选择本地项目文件夹…**。只有扫描本地仓库时才需要 Git。
+3. 使用自托管服务器时，填写服务器地址、账号和密码，点 **登录并同步**。首次使用可点 **创建新账号**。仅在本机使用时，直接点 **选择本地项目文件夹…**。只有扫描本地仓库时才需要 Git。
 
 点击关闭按钮后，窗口会隐藏到系统托盘，后台同步继续运行。单击托盘图标或再次启动应用可恢复窗口。要彻底退出，请右键托盘图标并选择 **退出**。升级或卸载前请先备份数据、退出看板及相关 AI 客户端。可从 Windows「设置 → 应用」卸载。
 
@@ -22,7 +22,7 @@
 
 升级前请关闭看板服务并备份数据，再将新版安装到原位置。已有项目、`data/` 和 `edge-profile/` 会保留。未填写的同步设置保持原值。安装和启动时会优先查找安装目录的 `runtime\python`，ZIP 包不含解释器。
 
-传入参数时安装程序不再提问。`-InstallDir` 指定目录，`-DeviceName` 设置设备名，`-SyncUrl` 和 `-SyncToken` 配置并启用云同步，`-AutoImport` 仅导入本机缺少的项目。`-NoShortcut` 跳过快捷方式，`-NoLaunch` 跳过启动，`-Force` 允许在其他目录替换同名程序文件。命令行参数可能被系统记录，建议通过交互提示或看板填写令牌。
+传入参数时安装程序不再提问。`-InstallDir` 指定目录，`-DeviceName` 设置设备名，`-AutoImport` 用已有登录状态导入本机缺少的项目。`-NoShortcut` 跳过快捷方式，`-NoLaunch` 跳过启动，`-Force` 允许在其他目录替换同名程序文件。新安装请在看板中登录，安装脚本不再接收服务器和凭据参数。
 
 ### 从源码启动
 
@@ -80,7 +80,7 @@ Git 关系、移植说明和提交标题用于推断分支进度。改写历史�
 
 ## 接入 AI 工具
 
-在本机看板打开 **云同步设置 → 复制 AI 接入指令**，粘贴到 T3 Code、Codex 或 Claude Code，让客户端配置并验证 `release-board`。指令会带上本机解释器和脚本的绝对路径，不含同步令牌。无需开启云同步。下面的手动示例适用于自行配置的客户端。
+在本机看板打开 **云同步 → 复制 AI 接入指令**，粘贴到 T3 Code、Codex 或 Claude Code，让客户端配置并验证 `release-board`。指令会带上本机解释器和脚本的绝对路径，不含账号凭据。无需开启云同步。下面的手动示例适用于自行配置的客户端。
 
 客户端直接启动 `mcp_server.py`，无需先运行网页服务。请将下面的脚本路径替换为本机的**绝对路径**。若客户端找不到 `python`，请将其替换为 Python 解释器的完整路径。在 Windows 上使用控制台解释器，以便通过标准输入输出通信。
 
@@ -157,29 +157,27 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 
 ## 可选的自托管同步
 
-默认关闭。每个服务器使用一个共享令牌，持有者可以查看和编辑服务器上的全部项目。请先备份已有数据，仅在自己的可信设备间使用。服务端只需要 Python 3.12 标准库，无需检出项目仓库或安装 Git。
+每台服务器只有一个所有者账号，登录后可以访问该服务器的全部项目。仅在本机使用无需注册。云端服务仅依赖 Python 3.12 标准库，无需 Git 或项目仓库。
 
-### 启动服务器
+### 启动服务器与首次建号
 
-在安全的环境中设置 `SYNC_TOKEN`，使用随机生成的长令牌，长度至少 16 个字符。请从密钥管理工具注入环境变量，避免将令牌放进命令历史、示例或镜像。
-
-- 直接运行 `python sync_server.py`。`HOST` 默认为 `127.0.0.1`，`PORT` 默认为 `18421`，`DATA_DIR` 默认为 `./cloud-data`。请将数据目录放在私有的持久存储中，定期备份。
-- 容器方式在仓库根目录运行 `docker compose -f deploy/docker-compose.example.yml up -d --build`。示例只发布到宿主机回环地址，并使用命名卷保存数据。
-- 跨设备访问时在服务前配置 HTTPS 反向代理，保留原始 `Host`，由代理覆盖 `X-Forwarded-Proto` 为 `https`，并设置 `COOKIE_SECURE=1`。只允许可信代理直连服务进程。`GET /healthz` 用于检查进程是否可用。设备接口还会验证 Bearer 令牌。
+- 在受信任的网络中运行 `python sync_server.py`。默认 `HOST=127.0.0.1`、`PORT=18421`、`DATA_DIR=./cloud-data`。也可以在仓库根目录运行 `docker compose -f deploy/docker-compose.example.yml up -d --build`。示例只发布到宿主机回环地址，容器根目录只读，数据写入命名卷。
+- **请先建号，再开放外部访问。** 首次打开网页，填写账号名、密码并确认密码，点 **创建并登录**。首个成功提交者成为所有者，之后关闭注册。账号名为 2–40 个英文字母、数字、点、短横线或下划线，登录时不区分大小写。密码为 6–128 个字符，建议使用独立的长随机密码。
+- 无人值守启动时，可通过部署环境同时注入 `ADMIN_USERNAME` 与 `ADMIN_PASSWORD`。仅在没有账号时初始化，建号后可以撤去这两个变量。重新设置环境变量不会覆盖已有账号。请勿将凭据写入源码、镜像或命令历史。
+- 服务端将密码的加盐 PBKDF2-HMAC-SHA256 摘要、签名密钥、浏览器会话和设备会话摘要写入 `DATA_DIR/auth.json`。将整个数据目录放在私有持久存储上并加密备份。不要单独删除认证文件，否则重启后服务将重新开放首次建号。
+- 跨设备访问使用 HTTPS 反向代理，保留原始 `Host`，由代理覆盖 `X-Forwarded-Proto` 为 `https`，设置 `COOKIE_SECURE=1`，限制只有可信代理能直接连接应用。`GET /healthz` 可检查服务。每个来源地址在 5 分钟内失败 10 次后会限流，代理还可按客户端地址限流。
+- 从旧版升级前先备份，并在私有网络完成建号。仅在旧客户端迁移期可显式设置 `SYNC_TOKEN`（至少 16 个字符）以兼容旧 Bearer 请求。它不用于网页登录或 Cookie 签名，改密不会撤销它。各设备完成账号登录后应移除此变量并重启。
 
 ### 连接多台电脑与手机
 
-1. 在第一台电脑点 **云同步**，打开 **启用云端跨电脑同步**，填写设备名、服务器的 HTTPS 地址和访问令牌。点 **测试连接**，按项目选择允许上传的内容，然后点 **保存设置** 和 **立即同步**。新添加的本地项目默认关闭同步。
-2. 在原电脑的 **云同步设置** 点 **复制换机连接码**。在新电脑的欢迎页粘贴，确认预填的电脑名，点 **一键连上并导入云端项目**。已有项目时可在 **云同步设置** 展开 **或粘贴连接码一键填入**。连接成功后只导入本机缺少的项目，保留原有项目和同步开关。只想导入个别项目时可手动配置并展开 **从云端导入项目**。本地代码仓库需要另行克隆。
-3. 手机浏览器打开同一 HTTPS 地址，输入令牌登录。可切换项目、编辑需求、查看只读快照或复制周报。点右上角菜单可切换视图或退出登录。
+1. 在网页用账号和密码登录。空看板上点 **＋ 新建项目**，输入名称即可创建项目。在侧栏 **账号与安全** 可改密和移除设备，手机端先打开右上角菜单。
+2. 桌面欢迎页点 **登录并同步** 会导入本机缺少的云端项目，已注册项目和保留的本地快照不会被覆盖。服务器地址可直接填写主机名，默认使用 HTTPS。开发测试可显式使用 `http://localhost:18421` 或 `http://127.0.0.1:18421`。
+3. 已有本地项目时，点侧栏 **云同步** 或标题栏的状态按钮登录。在 **账号与同步** 中填写设备名称，逐个开启要共享的项目，点 **保存设置** 和 **立即同步**。新建本地项目默认关闭上传。也可以展开 **从云端导入项目** 单独导入。导入的项目不含本地仓库，代码需另行克隆。
+4. 浏览器会话有效期为 30 天，桌面设备会话为 90 天。修改密码后其他会话失效。移除设备或退出登录会停止该设备同步，本机项目仍然保留。离线退出时仍会清除本机登录状态，可从其他设备移除旧会话。切换服务器后需重新选择要上传的项目。
 
-**保护换机连接码。** `rb-sync://` 连接码包含服务器地址和完整访问令牌，采用可逆编码，持有者可以读写全部云端项目。只在自己信任的设备间传递，请勿粘贴到 AI 对话中或放进截图。若发生泄露，请更换服务端令牌并重新连接各台电脑。
+### 配置和命令行
 
-### 手动配置与命令行
-
-1. 参考 [示例配置](config.example.json) 补充本机私有配置中的 `sync`。设置 `serverUrl`、`token` 和 `enabled: true`，仅为需要共享的项目设置 `syncEnabled: true`。各设备以同一项目 ID 关联。`timeoutSeconds` 默认为 10。
-2. 每台设备首次配置时将 `deviceId` 留空，保存同步设置或首次同步时会生成并保存独立标识。`deviceName` 默认使用主机名，可指定便于识别的别名。换机时不要复制另一台仍在使用的设备标识。
-3. 使用以下命令核对远端项目和同步结果。桌面端在本地编辑、会话导入和刷新后后台同步。MCP 写入和刷新后也会短时尝试。断网时可继续在本机工作，恢复连接后再次同步。
+桌面端将服务器地址、账号名、设备标识、设备名和设备会话保存在本机私有配置中，不保存密码。每台设备使用独立的 `deviceId`，默认使用主机名作为 `deviceName`。`timeoutSeconds` 默认为 10。桌面端在本地编辑、导入会话和刷新后后台同步，MCP 写入和刷新后也会短时尝试。断网时可继续在本机工作，恢复连接后再次同步。
 
 ```powershell
 python board_cli.py sync-remote-projects
@@ -188,28 +186,31 @@ python board_cli.py sync-cloud --all
 python board_cli.py sessions-sync --project demo-app --file sessions.json --device-name laptop --environment-id dev
 ```
 
-桌面服务提供同源 JSON 接口。`GET /api/sync/config` 返回脱敏设置和各项目状态。`POST /api/sync/config` 可同时提交 `{"sync":{"enabled":true},"projects":{"demo-app":true}}`，省略或留空令牌会保留原值。`POST /api/sync/test` 可用空对象验证已保存的连接。`POST /api/sync/now` 接受 `{"project":"demo-app"}` 或 `{"all":true}`。在新设备上使用 `GET /api/sync/remote-projects` 发现项目，再向 `POST /api/sync/import` 提交 `{"projectId":"demo-app"}`。导入项目的 `repoPath` 为空，可以查看和编辑需求、查看会话与设备快照，刷新时跳过本地 Git。
+桌面服务提供同源 JSON 接口。
 
-换机和 AI 接入仅在本机服务上提供。向 `POST /api/sync/pairing-code` 提交 `{}` 可取得已保存地址和令牌对应的连接码。`POST /api/sync/quick-connect` 接受 `code`、可选的 `deviceName` 和 `importAll`（默认开启），先验证连接，再保存设置并按需导入。`GET /api/mcp-info` 返回本机 MCP 启动路径、命令和接入指令。
+- `GET /api/sync/server-status?serverUrl=...` 无凭据探测首次建号状态。`POST /api/sync/setup` 和 `POST /api/sync/login` 接受 `serverUrl`、`username`、`password` 和可选的 `deviceName`。登录时 `importAll` 默认开启。登录响应仅包含公开配置和同步结果。
+- `POST /api/sync/logout` 退出登录。`POST /api/sync/password` 接受 `currentPassword` 与 `newPassword`。`GET /api/sync/devices` 列出设备，向 `POST /api/sync/devices/revoke` 提交 `id` 可移除对应会话。
+- `GET /api/sync/config` 返回脱敏设置和各项目状态。`POST /api/sync/config` 可提交 `{"projects":{"demo-app":true}}`。`POST /api/sync/now` 接受 `{"project":"demo-app"}` 或 `{"all":true}`。使用 `GET /api/sync/remote-projects` 查找项目，再向 `POST /api/sync/import` 提交 `{"projectId":"demo-app"}`。
+- `GET /api/mcp-info` 返回本机 MCP 启动路径、命令和接入指令。
 
 ### 数据范围与合并规则
 
 - 同步内容包括项目名称和基准分支、需求及其会话历史、分支标注、近期会话和各设备的轻量快照。快照包括分支名、提交摘要、版本标识、待发布项和环境状态。仓库路径、文档路径、云资源配置、完整提交列表和源码留在设备上。未推送分支仅共享摘要，仍需自行备份代码。
 - 需求按编号、分支按规范化名称合并。不同字段分别比较更新时间，手动锁定字段受保护。请保持各设备时钟准确。同一编号代表同一需求，切换设备新建需求前请先同步，以免离线独立建单分配相同编号。删除记录会阻止旧副本重新出现。
-- 关闭任一同步开关会停止该项目后续同步，已经上传的记录仍保留在服务器。私有配置中的令牌和两端的快照均以明文保存在磁盘上。同步前请检查内容，自动脱敏无法识别所有敏感信息。
+- 关闭项目同步会停止该项目后续同步，已经上传的记录仍保留在服务器。本机设备凭据和两端快照以明文保存在磁盘上。同步前请检查内容，自动脱敏无法识别所有敏感信息。
 
 ## 隐私与换机
 
-**公开源码时只提交经过检查的源文件。** `.gitignore` 排除了 `config.json`、`data/`、`edge-profile/`、旧版根目录 `state.json`、缓存、锁和临时文件。忽略规则无法清除已经提交的历史，也不会加密磁盘内容。发布前请检查 `git status --short` 和 `git diff --cached`，避免直接分享整个工作目录。
+**公开源码时只提交经过检查的源文件。** `.gitignore` 排除了 `config.json`、`defaults.json`、`cloud-data/`、`data/`、`edge-profile/`、旧版根目录 `state.json`、缓存、锁和临时文件。忽略规则无法清除已经提交的历史，也不会加密磁盘内容。发布前请检查 `git status --short` 和 `git diff --cached`，避免直接分享整个工作目录。
 
-- 项目路径、分支、作者、提交标题、需求内容和会话标识都可能包含私密信息。请勿把密码、访问令牌或签名链接写入看板内容。仅使用本机看板时无需配置同步令牌。
+- 项目路径、分支、作者、提交标题、需求内容和会话标识都可能包含私密信息。请勿把密码、设备凭据或签名链接写入看板内容。
 - 刷新默认可以执行 `git fetch --all --prune`，并查询已启用的 Azure 服务。只读本地 Git 引用时，使用 `sync --no-fetch --no-azure`，或向 `board_sync` 传入 `{"fetch":false,"includeAzure":false}`。
 - 仅授权可信的本机程序和 MCP 客户端。工具结果会提供给调用方，可能进入其模型上下文。分享剪贴板内容、报告或截图前先检查隐私信息。
 
 **换机时迁移私有数据**
 
-1. 停止写入，关闭看板服务及相关 MCP 客户端。将 `config.json` 与 `data/<项目ID>/state.json` 一起备份到个人加密存储。另行备份尚未推送的代码和本地分支。
-2. 在新电脑重新克隆 Release Board 和各项目仓库。将配置和项目快照按原来的相对位置恢复，保留项目 ID，修正 `repoPath`、Markdown 输出路径和 MCP 启动路径。
+1. 如有云端账号，先退出登录。停止写入，关闭看板服务及相关 MCP 客户端。将 `config.json` 与 `data/<项目ID>/state.json` 一起备份到个人加密存储。另行备份尚未推送的代码和本地分支。
+2. 在新电脑重新克隆 Release Board 和各项目仓库。将配置和项目快照按原来的相对位置恢复，保留项目 ID，修正 `repoPath`、Markdown 输出路径和 MCP 启动路径。重新登录前清空复制过来的 `sync.deviceId`，让新电脑生成独立标识。
 3. 运行 `python board_cli.py projects` 和 `python board_cli.py --project demo-app req-list` 核对数据，再刷新分支。浏览器资料、锁文件及 Python 缓存无需迁移。
 
 移除项目只会取消注册，已有记录会保留。若要重新接入原有快照，请在私有配置中恢复相同 ID 的项目条目。使用新 ID 可以建立独立的空白看板。
@@ -240,6 +241,8 @@ node --test tests/desktop_settings.test.js
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_electron.ps1
 python -m tests.electron_smoke
 ```
+
+公开构建默认不携带服务器地址。个人构建可在仓库根目录创建 Git 忽略的 `defaults.json`，内容仅为 `{"defaultServerUrl":"https://board.example.com"}`，在上述构建命令末尾添加 `-IncludeDefaults`。源码模式也会读取该文件。预填后仍可点 **切换** 编辑地址。请勿在文件中写入账号或凭据，也不要公开含有私有地址的安装包。
 
 在没有安装或运行 Electron 版 Release Board 的测试账户中运行 `tests.electron_smoke`。测试静默安装到临时目录，应用子进程的 PATH 仅包含 Windows 系统目录。测试会占用配置端口、导入本机同步项目、执行 MCP 命令、从已安装的 Electron 窗口截图，最后静默卸载并核对快捷方式和注册信息。截图与尺寸诊断默认写入 `dist/verify-v2-electron/`，可用 `--screenshots` 指定输出目录。
 

@@ -1,6 +1,7 @@
 """Real local and cloud HTTP services in an isolated Edge profile. Run as python -m tests.edge_sync."""
 import argparse
 import json
+import os
 import secrets
 import tempfile
 import threading
@@ -13,7 +14,7 @@ import scanner
 import server
 import sync_server
 from state_store import ROOT, Board, load_config, write_json
-from sync_engine import sync_project
+from sync_engine import login, sync_project
 from tests.edge import edge
 from tests.test_release_board import facts
 
@@ -30,7 +31,7 @@ def serving(service):
             thread.join()
 
 
-def sample(root, remote, token):
+def sample(root, remote, credentials):
     main = dict(id="docs", name="文档协作", repoPath=str(root / "docs"), qaBranch="qa", mainBranch="main")
     second = dict(main, id="reports", name="报表中心", repoPath=str(root / "reports"))
     private = dict(main, id="private", name="个人笔记", repoPath=str(root / "private"))
@@ -41,8 +42,8 @@ def sample(root, remote, token):
                                              sync=dict(deviceName="主开发机")))
     write_json(other / "config.json", dict(defaultProjectId="docs", projects=[dict(p, syncEnabled=True)
                                                                              for p in (main, second)],
-                                            sync=dict(enabled=True, deviceId="home", deviceName="家里电脑",
-                                                      token=token, serverUrl=remote)))
+                                            sync=dict(deviceId="home", deviceName="家里电脑")))
+    assert login(other, dict(credentials, serverUrl=remote), setup=True)["ok"]
 
     def scan(board, items):
         data = facts()
@@ -72,7 +73,7 @@ def sample(root, remote, token):
     return desktop
 
 
-def exercise(page, local, remote, token, screenshots, fresh):
+def exercise(page, local, remote, credentials, screenshots, fresh, blank, desktop_setup, new_server):
     errors, requests = [], []
 
     def observe(method, params):
@@ -81,7 +82,7 @@ def exercise(page, local, remote, token, screenshots, fresh):
             path = urlsplit(response["url"]).path
             status = response["status"]
             requests.append((path, status))
-            if status >= 400 and (path, status) != ("/api/auth/login", 401):
+            if status >= 400:
                 errors.append((path, status))
         elif method == "Network.loadingFailed":
             errors.append(params["errorText"])
@@ -89,7 +90,7 @@ def exercise(page, local, remote, token, screenshots, fresh):
             errors.append(method)
         elif method == "Log.entryAdded":
             entry = params["entry"]
-            if entry["level"] == "error" and entry["source"] != "network":
+            if entry["level"] == "error":
                 errors.append(entry["text"])
 
     page.on_event = observe
@@ -131,7 +132,14 @@ def exercise(page, local, remote, token, screenshots, fresh):
         overflow = js("""['html','body','.sidebar','main','header','#tools','#content','#drawer','#onboarding','#welcomeLocal',
           '#detail','#syncDialog','#newReq','#login','#loginForm'].filter(s=>
             visible(s) && one(s).scrollWidth>one(s).clientWidth)""")
-        assert not overflow and not errors, (name, overflow, errors)
+        vertical = js("""['#login','#loginForm','#welcomeCloud','#syncDialog','#passwordDialog'].filter(s=>
+            visible(s) && one(s).scrollHeight>one(s).clientHeight)""")
+        assert not overflow and not vertical and not errors, (name, overflow, vertical, errors)
+        clipped = js("""[...document.querySelectorAll(
+            '#devices time,#syncActions button,#accountHeader button,#loginForm .label,#loginForm button'
+        )].filter(el=>el.getClientRects().length && (el.scrollWidth>el.clientWidth+1 ||
+            el.getBoundingClientRect().bottom>innerHeight || el.getBoundingClientRect().top<0)).map(el=>el.outerHTML)""")
+        assert not clipped, clipped
         if name and screenshots:
             page.screenshot(screenshots / (name + ".png"))
 
@@ -139,33 +147,71 @@ def exercise(page, local, remote, token, screenshots, fresh):
         page.call("Emulation.setDeviceMetricsOverride", width=width, height=844, deviceScaleFactor=1, mobile=True)
         until(f"innerWidth==={width} && visible('#menu')")
 
+    def desktop(width=1160, height=760):
+        page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+
+    desktop()
+    page.open(blank)
+    until("visible('#loginConfirm') && one('#loginHeading').textContent==='创建你的云端账号'")
+    layout("cloud-setup")
+    page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    layout("cloud-setup-390")
+    fill("#loginUsername", credentials["username"])
+    fill("#loginPassword", credentials["password"])
+    fill("#loginConfirm", credentials["password"] + "x")
+    click("#loginButton")
+    until("visible('#loginError')")
+    fill("#loginConfirm", credentials["password"])
+    click("#loginButton")
+    until("visible('#firstCloudProject')")
+    desktop()
+    layout("cloud-empty")
+    click("#firstCloudProject")
+    assert not js("visible('#repoPath') || visible('#projectForm [name=qaBranch]')")
+    fill("#projectForm [name=name]", "新项目")
+    click("#saveProject")
+    until("visible('#logout') && one('#projectSelect').value==='project'")
+    assert js("one('#cloudUsername').innerText") == credentials["username"]
+    click("#logout")
+    until("visible('#loginUsername') && !visible('#loginConfirm')")
+    layout("cloud-login")
+
     page.open(local + "?desktopPreview=1")
     click("#addProject")
     assert not js("one('[name=syncEnabled]').checked")
     click("#cancelProject")
     click("#titleSync")
-    until("!visible('#copyPairing') && visible('#copyMcp')")
-    click("#syncEnabled")
-    fill("#serverUrl", remote)
-    fill("#syncToken", token)
+    until("visible('#syncLogin') && visible('#copyMcp')")
+    desktop(860, 560)
+    layout("desktop-login-modal")
+    click("#syncMode")
+    layout("desktop-setup-modal")
+    desktop()
+    assert js("visible('#syncFields [name=confirmation]')")
+    click("#syncMode")
+    fill("#syncFields [name=serverUrl]", remote)
+    fill("#syncFields [name=username]", credentials["username"])
+    fill("#syncFields [name=password]", credentials["password"])
+    click("#syncLogin")
+    until("visible('#syncProjects input') && !one('#syncForm').inert")
     click("#syncProjects input")
-    click("#testSync")
-    until("one('#syncMessage').textContent.includes('连接成功')")
     click("#saveSync")
-    until("one('#syncToken').placeholder.includes('已保存') && !one('#syncToken').value")
+    until("one('#syncMessage').textContent.includes('已保存')")
     click("#syncNow")
-    until("one('#syncStatus').textContent.includes('已同步')")
-    assert js("one('#titleSyncLabel').innerText==='云同步正常' && visible('#titleSync .dot.ok')")
-    click("#copyPairing")
-    until("copied.startsWith('rb-sync://') && one('#toast').innerText.includes('已复制连接码')")
-    code = js("copied")
-    click("#copyMcp")
-    until("copied.includes('release-board') && copied.includes('mcp_server.py') && visible('#toast')")
-    assert token not in js("copied")
-    click("#importPanel summary")
-    until("visible('[data-import=reports]')")
+    until("one('#syncStatus').textContent.includes('已同步') && !one('#syncForm').inert")
+    assert js("one('#titleSyncLabel').innerText.includes('已登录') && visible('#titleSync .dot.ok')")
+    click("#devicesPanel summary")
+    until("visible('[data-revoke]') && one('#devices').innerText.includes('当前设备')")
     assert js("one('#syncProjects').innerText.includes('仅本地，不上传') && one('#syncProjects').innerText.includes('已开启云同步')")
     layout("desktop-sync-modal")
+    desktop(860, 560)
+    layout("desktop-sync-modal-860")
+    desktop()
+    click("#copyMcp")
+    until("copied.includes('release-board') && copied.includes('mcp_server.py') && visible('#toast')")
+    assert credentials["password"] not in js("copied")
+    click("#importPanel summary")
+    until("visible('[data-import=reports]')")
     click("#closeSync")
     assert js("visible('#snapshots .devicePill') && visible('#recent .devicePill')")
     click("#theme")
@@ -184,44 +230,51 @@ def exercise(page, local, remote, token, screenshots, fresh):
     click("#weekly")
     until("copied.includes('按月汇总进度')")
 
-    page.open(fresh)
-    until("visible('#quickConnect') && one('#firstDeviceName').value==='书房电脑'")
-    assert js("one('#pairingCode').type==='password' && !visible('.sidebar')")
-    layout("onboarding-quick-connect")
-    for width in (320, 390):
-        page.call("Emulation.setDeviceMetricsOverride", width=width, height=844, deviceScaleFactor=1, mobile=True)
-        layout()
-    page.call("Emulation.setDeviceMetricsOverride", width=1140, height=840, deviceScaleFactor=1, mobile=False)
-    fill("#pairingCode", code)
-    click("#quickConnect")
+    desktop(860, 560)
+    page.open(fresh + "?desktopPreview=1")
+    until("visible('#connectSubmit') && !visible('.sidebar')")
+    fill("#connectFields [name=serverUrl]", remote)
+    fill("#connectFields [name=username]", credentials["username"])
+    fill("#connectFields [name=password]", credentials["password"])
+    click("#connectSubmit")
     until("visible('#syncSettings') && one('#toast').innerText.includes('导入 2 个项目')")
-    assert js("!one('#pairingCode').value && one('#projectSelect').options.length===2")
-    click("#theme")
+    assert js("!one('#connectFields [name=password]').value && one('#projectSelect').options.length===2")
     click("#syncSettings")
-    until("visible('#copyPairing') && visible('#copyMcp') && !one('#pairingPanel').open && !visible('#toast')")
-    layout("sync-modal-pairing")
-    click("#pairingPanel summary")
-    fill("#syncCode", code)
-    click("#pairSync")
-    until("!visible('#syncDialog') && one('#toast').innerText.includes('导入 0 个项目')")
-    assert js("!one('#syncCode').value && one('#projectSelect').options.length===2")
+    until("visible('#copyMcp') && visible('#signOut')")
+    click("#signOut")
+    until("visible('#syncLogin') && visible('#copyMcp')")
+    assert js("one('#projectSelect').options.length===2")
+    click("#closeSync")
 
     page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
     page.open(remote + "?desktopPreview=1")
-    until("visible('#loginToken')")
-    assert js("one('#loginToken').type==='password' && !visible('.sidebar') && !visible('.app-titlebar')")
-    layout()
-    print("Cloud login (scroll/client width)", js("[document.documentElement.scrollWidth, innerWidth]"))
-    page.call("Emulation.setDeviceMetricsOverride", width=1140, height=840, deviceScaleFactor=1, mobile=False)
-    layout("cloud-login")
-    fill("#loginToken", secrets.token_hex())
-    click("#loginButton")
-    until("visible('#loginError')")
-    fill("#loginToken", token)
+    until("visible('#loginPassword')")
+    assert js("one('#loginPassword').type==='password' && !visible('.sidebar') && !visible('.app-titlebar')")
+    layout("cloud-login-390")
+    desktop()
+    fill("#loginUsername", credentials["username"].lower())
+    fill("#loginPassword", credentials["password"])
     click("#loginButton")
     until("visible('.cloudBadge') && visible('#logout')")
-    assert js("!visible('#syncSettings') && !visible('#refresh') && !visible('#addProject') && !visible('.app-titlebar')")
-    assert js("!visible('#quickConnect') && !visible('#copyPairing') && !visible('#copyMcp')")
+    assert js("!visible('#syncSettings') && !visible('#refresh') && visible('#addProject') && !visible('.app-titlebar')")
+    assert js("!visible('#connectSubmit') && !visible('#copyMcp')")
+    click("#accountSettings")
+    until("document.querySelectorAll('[data-revoke]').length===2")
+    layout("cloud-account")
+    mobile(390)
+    layout("cloud-account-390")
+    desktop()
+    click("[data-revoke]")
+    until("document.querySelectorAll('[data-revoke]').length===1")
+    click("#changePassword")
+    fill("#currentPassword", credentials["password"])
+    changed = secrets.token_hex()
+    fill("#newPassword", changed)
+    fill("#newConfirm", changed)
+    click("#savePassword")
+    until("!visible('#passwordDialog') && one('#syncMessage').innerText.includes('密码已修改')")
+    assert not js("visible('[data-revoke]')")
+    click("#closeSync")
     click("#theme")
     for width in (320, 768):
         mobile(width)
@@ -256,11 +309,27 @@ def exercise(page, local, remote, token, screenshots, fresh):
     until("document.querySelectorAll('.reqLine').length===1")
     click("#menu")
     click("#logout")
-    until("visible('#loginToken') && !visible('main')")
+    until("visible('#loginUsername') && !visible('main')")
+    layout()
+    desktop(860, 560)
+    page.open(desktop_setup + "?desktopPreview=1")
+    click("#connectMode")
+    fill("#connectFields [name=serverUrl]", new_server)
+    fill("#connectFields [name=username]", credentials["username"])
+    fill("#connectFields [name=password]", credentials["password"])
+    fill("#connectFields [name=confirmation]", credentials["password"])
+    click("#connectSubmit")
+    until("visible('#connectedWelcome') && !visible('#connectForm')")
+    assert js("one('#connectedName').innerText") == credentials["username"]
+    click("#openAccount")
+    until("visible('#accountName') && visible('#importPanel')")
+    click("#signOut")
+    until("visible('#syncLogin')")
+    click("#closeSync")
+    until("visible('#connectSubmit') && !visible('#connectedWelcome')")
     layout()
     assert not any(path == "/api/refresh" for path, _ in requests), "Unexpected Git refresh"
-    assert requests.count(("/api/auth/login", 401)) == 1
-    print(f"{len(requests)} responses, one expected login rejection, no JS errors or unexpected failures.")
+    print(f"{len(requests)} responses, no browser errors or unexpected failures.")
 
 
 def main():
@@ -271,17 +340,21 @@ def main():
         screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-") as directory:
         root = Path(directory)
-        token = secrets.token_urlsafe()
-        cloud = sync_server.create_server("localhost", 0, data_dir=root / "cloud", token=token, cookie_secure=False)
-        with serving(cloud) as remote:
-            desktop = sample(root, remote, token)
+        credentials = dict(username="Demo", password=secrets.token_urlsafe())
+        with patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN=""):
+            cloud = sync_server.create_server("127.0.0.1", 0, data_dir=root / "cloud", cookie_secure=False)
+            empty = sync_server.create_server("127.0.0.1", 0, data_dir=root / "empty", cookie_secure=False)
+            private = sync_server.create_server("127.0.0.1", 0, data_dir=root / "private-cloud", cookie_secure=False)
+        with serving(cloud) as remote, serving(empty) as blank, patch("state_store.ROOT", root):
+            desktop = sample(root, remote, credentials)
             fresh = root / "new"
             fresh.mkdir()
             write_json(fresh / "config.json", dict(projects=[], sync=dict(deviceName="书房电脑")))
-            with (serving(server.create_server(root=desktop, port=0)) as local,
+            with (serving(server.create_server(root=desktop, port=0)) as local, serving(private) as new_server,
+                  serving(server.create_server(root=root / "new-install", port=0)) as desktop_setup,
                   serving(server.create_server(root=fresh, port=0)) as new_pc, edge(root / "profile") as page):
                 print(page.call("Browser.getVersion")["product"], flush=True)
-                exercise(page, local, remote, token, screenshots, new_pc)
+                exercise(page, local, remote, credentials, screenshots, new_pc, blank, desktop_setup, new_server)
                 assert len(load_config(fresh)["projects"]) == 2
                 assert [p["syncEnabled"] for p in load_config(desktop)["projects"]] == [True, False, True]
                 assert {p["id"] for p in cloud.store.projects()} == {"docs", "reports"}

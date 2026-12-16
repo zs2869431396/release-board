@@ -15,7 +15,7 @@ from unittest.mock import patch
 import scanner
 from server import create_server, runtime_port
 from state_store import (Board, Busy, Locked, ROOT, add_project, default_data_root, exclusive, load_config,
-                         render_weekly_report, save_config, view, write_json)
+                         normalize_sync, public_sync, render_weekly_report, save_config, view, write_json)
 from tests.test_release_board import facts
 
 
@@ -63,6 +63,24 @@ class ProjectsFixture(unittest.TestCase):
 
 
 class StorageTests(ProjectsFixture):
+    def test_personal_build_default_and_server_url_validation(self):
+        with patch("state_store.ROOT", self.root):
+            self.assertEqual(public_sync(self.settings)["defaultServerUrl"], "")
+            path = self.root / "defaults.json"
+            for invalid in ("broken", "[]", '{"defaultServerUrl":"file:///root"}'):
+                path.write_text(invalid)
+                self.assertEqual(public_sync(self.settings)["defaultServerUrl"], "")
+            write_json(path, {"defaultServerUrl": " Board.Example.org:8443/board/ "})
+            self.assertEqual(public_sync(self.settings)["defaultServerUrl"], "https://board.example.org:8443/board")
+            self.assertEqual(public_sync(self.settings)["serverUrl"], "")
+            self.assertEqual(normalize_sync(dict(serverUrl="example.org"))["serverUrl"], "https://example.org")
+            for value in ("http://localhost:8080", "http://127.0.0.1:1234", "https://example.org"):
+                self.assertEqual(normalize_sync(dict(serverUrl=value + "//"))["serverUrl"], value)
+            for value in ("http://example.org", "https://", "https://user@example.org", "https://example.org:0",
+                          "bad host", "example.org:65536", "file:///foo", "example.org/?a", "example.org/#b"):
+                with self.assertRaises(ValueError, msg=value):
+                    normalize_sync(dict(serverUrl=value))
+
     def test_two_projects_independent_data_locks_and_documents(self):
         with patch("scanner.scan", return_value=facts()):
             self.alpha.sync()

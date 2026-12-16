@@ -13,8 +13,6 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
-from sync_engine import encode_pairing_code
-
 SETUP = Path(__file__).resolve().parents[1] / "dist" / "Release-Board-Setup.exe"
 APP_KEY = r"Software\Release-Board"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Release-Board"
@@ -140,20 +138,21 @@ def run_smoke(root, test_launcher):
         assert any(t["name"] == "board_context" for t in json.loads(reply.stdout)["result"]["tools"])
         print("Health, empty state, MCP paths and isolated stdio tools/list OK", flush=True)
 
-        remote, token = free_port(), secrets.token_urlsafe()
+        remote = free_port()
+        credentials = dict(username="Demo", password=secrets.token_urlsafe())
         cloud = start(python, app / "sync_server.py", HOST="127.0.0.1", PORT=str(remote),
-                      DATA_DIR=str(root / "remote"), SYNC_TOKEN=token)
-        assert ready(cloud, remote, "/api/sync/projects", token)["ok"]
+                      DATA_DIR=str(root / "remote"), SYNC_TOKEN="", ADMIN_USERNAME="", ADMIN_PASSWORD="")
+        assert ready(cloud, remote, "/api/auth/status")["setupRequired"]
+        token = request(remote, "/api/auth/setup", dict(credentials, issueToken=True))["token"]
         request(remote, "/api/projects", dict(id="sample", name="示例"), token)
         request(remote, "/api/requirements", dict(title="导入验证"), token)
-        code = encode_pairing_code(f"http://127.0.0.1:{remote}", token)
-        result = request(port, "/api/sync/quick-connect", dict(code=code))
-        assert result["ok"] and result["projectCount"] == result["importedCount"] == 1
+        result = request(port, "/api/sync/login", dict(credentials, serverUrl=f"http://127.0.0.1:{remote}"))
+        assert result["ok"] and result["imported"] == 1
         assert request(port, "/api/state")["requirements"][0]["title"] == "导入验证"
-        assert request(port, "/api/sync/pairing-code", {})["code"] == code
+        assert len(request(port, "/api/sync/devices")["devices"]) == 2
         cloud.terminate()
         cloud.wait(timeout=10)
-        print("Live cloud pairing, project import and code copy OK", flush=True)
+        print("Live cloud login, project import and device list OK", flush=True)
 
         profile = app / "edge-profile" / "sentinel"
         profile.parent.mkdir()

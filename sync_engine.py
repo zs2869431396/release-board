@@ -1,19 +1,20 @@
 """Opt-in board replication. Only the allowlisted wire model crosses the network."""
-import base64
 import json
 import re
 import socket
 import threading
+import uuid
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import scanner
 from state_store import (Board, Busy, LISTS, MILESTONES, PRIORITY, REQ_FIELDS, REQ_STATUS, SESSION_FIELDS,
                          STATUS, SYNC_DEFAULTS, branch_key, default_entry, empty_state, exclusive,
-                         init_requirements, load_config, normalize_sync, public_sync,
+                         default_server_url, init_requirements, load_config, normalize_server_url, normalize_sync, public_sync,
                          resolve_project, safe, save_config, validate_project_id)
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -25,39 +26,7 @@ BRANCH_FIELDS = ("key", "name", "sha", "date", "aheadCount", "isLocal", "isRemot
 RELEASE_FIELDS = ("key", "title", "sha", "count", "date", "owner")
 ENV_FIELDS = ("sourceSha", "slot", "powerState", "branch", "state", "cached", "observedAt")
 PRIVATE_FIELDS = {"repoPath", "obsidianMemoPath", "obsidianRequirementsPath", "azure", "token", "password", "secret"}
-PAIRING_PREFIX = "rb-sync://"
-PAIRING_ERROR = "连接码格式无效，请重新从已配置的电脑复制。"
-
-
-def _pairing_settings(server_url, token):
-    sync = normalize_sync(dict(serverUrl=server_url, token=token))
-    url, token = sync["serverUrl"], sync["token"]
-    if not url or "?" in url or "#" in url or len(token) < 16:
-        raise ValueError(PAIRING_ERROR)
-    return dict(serverUrl=url, token=token)
-
-
-def encode_pairing_code(server_url, token):
-    options = _pairing_settings(server_url, token)
-    payload = dict(v=1, u=options["serverUrl"], t=options["token"])
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return PAIRING_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def decode_pairing_code(code):
-    try:
-        if not isinstance(code, str) or not code.startswith(PAIRING_PREFIX):
-            raise ValueError
-        text = code[len(PAIRING_PREFIX):]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", text):
-            raise ValueError
-        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-        payload = json.loads(raw.decode("utf-8"))
-        if (not isinstance(payload, dict) or type(payload.get("v")) is not int or payload["v"] != 1):
-            raise ValueError
-        return _pairing_settings(payload.get("u"), payload.get("t"))
-    except (ValueError, RecursionError):
-        raise ValueError(PAIRING_ERROR) from None
+EXPIRED = "登录已失效，请重新登录"
 
 
 def select(row, fields):
@@ -350,31 +319,69 @@ class SyncClient:
         self.options = normalize_sync(sync)
         self.timeout = min(self.options["timeoutSeconds"], timeout) if timeout else self.options["timeoutSeconds"]
 
-    def _request(self, route, payload=None):
+    def _request(self, route, payload=None, *, public=False):
         token, base = self.options["token"], self.options["serverUrl"]
-        if not token or not base:
-            return dict(ok=False, error="请配置同步地址和令牌。")
+        if not base:
+            return dict(ok=False, error="请填写服务器地址。")
+        headers = {"Content-Type": "application/json"}
+        if not public:
+            if not token:
+                return dict(ok=False, error=EXPIRED if self.options["username"] else "请先登录。")
+            headers["Authorization"] = "Bearer " + token
+            if self.options["username"]:
+                headers["X-Board-Device-Name"] = quote(self.options["deviceName"] or socket.gethostname(), safe="")
         try:
             data = _stable(payload).encode("utf-8") if payload is not None else None
-            req = Request(base + "/api/sync/" + route, data=data,
-                          headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            req = Request(base + "/api/" + route, data=data, headers=headers)
             with build_opener(_NoRedirect()).open(req, timeout=self.timeout) as res:
                 raw = res.read(MAX_BYTES + 1)
             if len(raw) <= MAX_BYTES:
                 result = json.loads(raw)
-                if isinstance(result, dict) and result.get("ok") is True:
-                    return result
+                if isinstance(result, dict):
+                    if route == "auth/status":
+                        if result.get("mode") == "cloud" and type(result.get("setupRequired")) is bool:
+                            return dict(ok=True, setupRequired=result["setupRequired"])
+                    elif result.get("ok") is True:
+                        return result
         except HTTPError as exc:
             exc.close()
-            return dict(ok=False, error=f"同步请求失败 (HTTP {exc.code})。")
+            # Never echo a remote response. It may contain submitted credentials.
+            message = {
+                400: ("请检查当前密码和新密码。" if route == "auth/password" else
+                      "请检查账号、密码和设备信息。" if public else "请检查同步项目和设备信息。"),
+                401: "账号或密码不正确。" if public else EXPIRED,
+                409: "此服务器已有账号，请直接登录。" if route == "auth/setup" else "服务器繁忙，请重试。",
+                429: "登录尝试过多，请稍后再试。"
+            }.get(exc.code, f"同步请求失败 (HTTP {exc.code})。")
+            return dict(ok=False, error=message, status=exc.code)
         except (OSError, HTTPException, OverflowError):
             return dict(ok=False, error="无法连接同步服务器，请检查网络、证书和超时设置。")
         except (ValueError, RecursionError):
             pass
         return dict(ok=False, error="同步服务器返回了无效数据。")
 
+    def status(self):
+        return self._request("auth/status", public=True)
+
+    def login(self, name, password, *, setup=False):
+        body = dict(username=name, password=password, issueToken=True,
+                    deviceId=self.options["deviceId"], deviceName=self.options["deviceName"])
+        return self._request("auth/setup" if setup else "auth/login", body, public=True)
+
+    def account(self, action, body=None):
+        response = self._request("auth/" + action, body)
+        if not response["ok"]:
+            return response
+        if action == "devices":
+            devices = response.get("devices")
+            if not isinstance(devices, list) or not all(isinstance(row, dict) for row in devices):
+                return dict(ok=False, error="远端设备列表无效。")
+            fields = ("id", "deviceId", "deviceName", "createdAt", "lastSeenAt", "current")
+            return dict(ok=True, devices=[select(row, fields) for row in devices])
+        return dict(ok=True)
+
     def list_remote_projects(self):
-        reply = self._request("projects")
+        reply = self._request("sync/projects")
         if reply["ok"] and not isinstance(reply.get("projects"), list):
             return dict(ok=False, error="远端项目列表无效。")
         return reply
@@ -384,10 +391,10 @@ class SyncClient:
         return dict(ok=True, projectCount=len(reply["projects"])) if reply["ok"] else reply
 
     def sync_project(self, project_id, payload):
-        return self._request("project/" + validate_project_id(project_id), payload)
+        return self._request("sync/project/" + validate_project_id(project_id), payload)
 
     def get_project(self, project_id):
-        return self._request("project/" + validate_project_id(project_id))
+        return self._request("sync/project/" + validate_project_id(project_id))
 
 
 def list_remote_projects(sync):
@@ -417,13 +424,12 @@ def updated_options(settings, patch):
     current = settings.get("sync", SYNC_DEFAULTS)
     if not isinstance(patch, dict):
         raise ValueError("请提供同步设置。")
-    changes = {k: v for k, v in patch.items()
-               if k not in ("hasToken", "tokenPreview", "projectSyncEnabled", "lastSyncedAt", "lastSyncError")}
-    if isinstance(changes.get("token"), str) and not changes["token"].strip():
-        del changes["token"]
-    if changes.get("deviceId") == "":
-        changes.pop("deviceId", None)
-    return normalize_sync({**current, **changes})
+    if patch.keys() - {"deviceName", "enabled", "timeoutSeconds"}:
+        raise ValueError("请通过账号登录来更改服务器或账号。")
+    options = normalize_sync({**current, **patch})
+    if len(options["deviceName"]) > 128:
+        raise ValueError("设备名称最多 128 个字符。")
+    return options
 
 
 def save_sync_config(root, body, project=None):
@@ -494,6 +500,8 @@ def sync_project(board, *, timeout=None):
                                           if local.config["repoPath"] else {})
             response = SyncClient(options, timeout=timeout).sync_project(local.id, payload)
             if not response["ok"]:
+                if response.get("status") == 401 and not expire_session(board.root, options):
+                    return dict(ok=False, projectId=board.id, error="登录状态已更改，请重试。")
                 return _sync_error(local, response["error"])
             remote = scrub_project_payload(response["merged"], sync={"token": options["token"]})
             validate_payload(remote, local.id)
@@ -520,49 +528,112 @@ def sync_project(board, *, timeout=None):
 def sync_all(root, settings):
     if not settings.get("sync", {}).get("enabled"):
         return dict(ok=False, error="尚未启用云同步。")
-    results = [sync_project(Board(root, settings, project=p["id"]))
-               for p in settings["projects"] if p["syncEnabled"]]
+    results = []
+    for project in settings["projects"]:
+        if project["syncEnabled"]:
+            result = sync_project(Board(root, settings, project=project["id"]))
+            results.append(result)
+            if result.get("error") == EXPIRED:
+                break
     return dict(ok=all(r["ok"] for r in results), results=results)
 
 
-def quick_connect(root, code, *, device_name="", import_all=True):
-    """Use the authenticated project listing as the connection test, before any write."""
+def server_status(server_url):
     try:
-        pairing = decode_pairing_code(code)
-    except ValueError:
-        return dict(ok=False, error=PAIRING_ERROR)
-    if type(import_all) is not bool or not isinstance(device_name, str):
-        return dict(ok=False, error="设备名称或导入选项无效。")
-    root = Path(root)
-    try:
+        base = normalize_server_url(server_url)
+    except ValueError as exc:
+        return dict(ok=False, setupRequired=False, serverUrl="", error=str(exc))
+    result = SyncClient(dict(serverUrl=base), timeout=5).status()
+    return dict(result, serverUrl=base, setupRequired=result.get("setupRequired", False))
+
+
+def expire_session(root, options):
+    # An in-flight request using an old device key must not invalidate a subsequent login.
+    with exclusive(root / ".config.lock"):
         settings = load_config(root)
-        options = updated_options(settings, dict(pairing, enabled=True,
-                                                 deviceName=device_name.strip() or socket.gethostname()))
-        reply = SyncClient(options).list_remote_projects()
-        if not reply["ok"]:
-            return reply
-        ids = [validate_project_id(item["id"]) for item in reply["projects"]]
+        if settings.get("sync") != options:
+            return False
+        if options["username"]:
+            settings["sync"].update(enabled=False, token="")
+            save_config(root, settings)
+        return True
+
+
+def logout(root):
+    root = Path(root)
+    with exclusive(root / ".account.lock", wait=False):
+        with exclusive(root / ".config.lock"):
+            settings = load_config(root)
+            previous = settings.get("sync", SYNC_DEFAULTS)
+            settings["sync"] = dict(previous, username="", token="", enabled=False)
+            saved = save_config(root, settings)
+        # Local sign-out is complete even when the server is down.
+        if previous["token"]:
+            SyncClient(previous, timeout=3).account("logout", {})
+    return dict(ok=True, sync=public_sync(saved))
+
+
+def login(root, body, *, setup=False):
+    root = Path(root)
+    name, password = body.get("username"), body.get("password")
+    if (body.keys() - {"serverUrl", "username", "password", "deviceName", "importAll"}
+            or type(body.get("importAll", True)) is not bool or not isinstance(body.get("deviceName", ""), str)):
+        raise ValueError("请检查登录选项和设备名称。")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{2,40}", name.strip()):
+        raise ValueError("账号名需为 2–40 个英文字母、数字、点、短横线或下划线。")
+    if not isinstance(password, str) or not 6 <= len(password) <= 128:
+        raise ValueError("密码长度需为 6–128 个字符。")
+    with exclusive(root / ".account.lock", wait=False):
+        settings = load_config(root)
+        previous = settings.get("sync", SYNC_DEFAULTS)
+        options = normalize_sync(dict(enabled=True, serverUrl=body.get("serverUrl", default_server_url()),
+                                      deviceId=previous["deviceId"] or str(uuid.uuid4()),
+                                      deviceName=body.get("deviceName", "").strip() or previous["deviceName"]
+                                      or socket.gethostname(), timeoutSeconds=previous["timeoutSeconds"]))
+        response = SyncClient(options).login(name.strip(), password, setup=setup)
+        if not response["ok"]:
+            return response
+        token, display = response.get("token"), response.get("username")
+        if (response.get("authenticated") is not True or not isinstance(display, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{2,40}", display) or display.lower() != name.strip().lower()
+                or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", token)):
+            return dict(ok=False, error="服务器未返回有效的设备登录信息。")
+        options.update(username=display, token=token)
         with exclusive(root / ".config.lock"):
             current = load_config(root)
             if current.get("sync") != settings.get("sync"):
-                return dict(ok=False, error="同步配置已更改，请重试。")
+                raise ValueError("同步配置已更改，请重试。")
+            if previous["serverUrl"] and previous["serverUrl"] != options["serverUrl"]:
+                # Consent to publish local projects is specific to the original server.
+                for project in current["projects"]:
+                    project["syncEnabled"] = False
             current["sync"] = options
             saved = save_config(root, current)
-        imported = 0
-        if import_all:
+        result = dict(ok=True, sync=public_sync(saved))
+        if setup:
+            return result
+        result.update(imported=0, results=[])
+        if body.get("importAll", True):
+            remote = SyncClient(options).list_remote_projects()
+            if not remote["ok"]:
+                return dict(result, warning=remote["error"])
             existing = {p["id"] for p in saved["projects"]}
-            for key in ids:
-                if key in existing or (root / "data" / key / "state.json").exists():
-                    continue
-                result = import_remote_project(root, key, expected_sync=saved["sync"])
-                if not result["ok"]:
-                    return dict(ok=False, error="已连接，但有项目未能导入。请重试。")
-                existing.add(key)
-                imported += 1
-        return dict(ok=True, projectCount=len(ids), importedCount=imported,
-                    deviceName=options["deviceName"], serverUrl=options["serverUrl"])
-    except (Busy, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-        return dict(ok=False, error="连接或导入未完成，请检查同步配置、远端项目和本机写入权限。")
+            for project in remote["projects"]:
+                try:
+                    key = validate_project_id(project["id"])
+                    if key in existing or (root / "data" / key / "state.json").exists():
+                        continue
+                    imported = import_remote_project(root, key, expected_sync=options)
+                    if not imported["ok"]:
+                        result["warning"] = imported["error"]
+                        continue
+                    existing.add(key)
+                    result["imported"] += 1
+                except (Busy, OSError, ValueError, TypeError, KeyError):
+                    result["warning"] = "部分项目未能导入，请在同步设置中重试。"
+        result["results"] = sync_all(root, load_config(root)).get("results", [])
+        result["sync"] = public_sync(load_config(root))
+        return result
 
 
 def import_remote_project(root, project_id, *, expected_sync=None):

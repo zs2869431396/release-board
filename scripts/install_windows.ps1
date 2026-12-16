@@ -2,8 +2,6 @@
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE 'Release-Board'),
     [string]$DeviceName,
-    [string]$SyncUrl,
-    [string]$SyncToken,
     [switch]$AutoImport,
     [switch]$NoShortcut,
     [switch]$NoLaunch,
@@ -82,14 +80,12 @@ def configure():
     fresh = not (root / 'config.json').exists()
     if fresh:
         patch.setdefault('deviceName', socket.gethostname())
-    if 'serverUrl' in patch or 'token' in patch:
-        patch['enabled'] = True
     options = updated_options(settings, patch)
     count = 0
     if options['enabled']:
         connection = test_connection(options)
         if not connection['ok']:
-            if request['import'] or patch.get('enabled'):
+            if request['import']:
                 return dict(error='connection')
             count = -1
         else:
@@ -123,7 +119,7 @@ except Exception:
     print(json.dumps(dict(error='config')))
 '@
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    $request = @{sync = @{deviceName = $DeviceName; serverUrl = $SyncUrl; token = $SyncToken}; import = $Import}
+    $request = @{sync = @{deviceName = $DeviceName}; import = $Import}
     $arguments = @()
     if ($python.Prefix) { $arguments += $python.Prefix.Trim() }
     $arguments += @('-I', '-B', '-S', '-c', $code)
@@ -134,8 +130,8 @@ except Exception:
         $result = $line | ConvertFrom-Json
     } finally { Pop-Location }
     switch ($result.error) {
-        'connection' { throw '连接失败，请检查同步地址、访问令牌和网络后重试。' }
-        'disabled'   { throw '自动导入需要先配置同步服务器地址和访问令牌。' }
+        'connection' { throw '连接失败，请检查网络或在看板中重新登录。' }
+        'disabled'   { throw '自动导入需要先在看板中登录。' }
         'changed'    { throw '同步设置已被其他程序修改，请重新安装。' }
         'import'     { throw '部分项目导入失败，请在云同步设置中重试。' }
         'config'     { throw '无法更新配置或导入项目，请检查 config.json、项目数据和写入权限。' }
@@ -149,23 +145,18 @@ try {
         $path = Read-Host "安装位置（回车使用 $InstallDir）"
         if ($path) { $InstallDir = $path.Trim('"') }
         $DeviceName = Read-Host '本机设备名称（回车保留原设置，新安装使用电脑名）'
-        if (Confirm-ReleaseBoardAction '要配置云同步吗？跳过会保留已有设置') {
-            $SyncUrl = Read-Host '同步服务器地址'
-            $secret = Read-Host '访问令牌（输入时隐藏，回车保留已保存的令牌）' -AsSecureString
-            $SyncToken = [Net.NetworkCredential]::new('', $secret).Password
-        }
+        Write-Host '安装完成后可在看板中登录云端账号。'
     }
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     $python = Get-ReleaseBoardInterpreter
     Install-ReleaseBoardFiles
     $result = Set-ReleaseBoardConfiguration $AutoImport.IsPresent
-    $SyncToken = $null
     if ($result.count -lt 0) {
-        Write-Warning '暂时无法连接云端。已有设置已保留，可稍后在看板中测试连接。'
+        Write-Warning '暂时无法连接云端。已有设置已保留，可稍后在看板中重新登录。'
     } elseif ($result.enabled) {
         Write-Host "云端连接成功，共有 $($result.count) 个项目。"
         if ($interactive -and $result.count -gt 0 -and (Confirm-ReleaseBoardAction '导入本机还没有的云端项目吗？')) {
-            $DeviceName = $SyncUrl = $null
+            $DeviceName = $null
             $result = Set-ReleaseBoardConfiguration $true
         }
         Write-Host "本次新导入 $($result.imported) 个项目。"

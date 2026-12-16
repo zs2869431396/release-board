@@ -1,7 +1,14 @@
 [CmdletBinding()]
-param()
+param(
+    [switch]$IncludeDefaults,
+    [string]$OutputName = 'Release-Board-Setup.exe'
+)
 
 $ErrorActionPreference = 'Stop'
+if ($OutputName -notmatch '\A[a-z0-9][a-z0-9._-]{0,250}\.exe\z' -or
+    $OutputName -match '\A(con|prn|aux|nul|com[0-9]|lpt[0-9])\.') {
+    throw 'OutputName must be a safe .exe filename without a directory.'
+}
 $env:ELECTRON_RUN_AS_NODE = $null
 $root = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $root 'desktop'
@@ -9,12 +16,24 @@ $dist = Join-Path $root 'dist'
 $cache = Join-Path $dist '.cache'
 $stage = Join-Path $desktop '.stage'
 $packaged = Join-Path $desktop 'dist\win-unpacked\resources'
-$setup = 'Release-Board-Setup.exe'
 $files = @(
     'server.py', 'state_store.py', 'scanner.py', 'sync_engine.py', 'sync_server.py',
     'board_cli.py', 'mcp_server.py', 'LICENSE', 'assets/app.ico',
     'static/index.html', 'static/board.css', 'static/board.js'
 )
+# Keep public builds generic even if a developer has local defaults.
+if ($IncludeDefaults) {
+    $path = Join-Path $root 'defaults.json'
+    $defaults = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $url = $null
+    if ($defaults -isnot [pscustomobject] -or @($defaults.PSObject.Properties).Count -ne 1 -or
+        $defaults.defaultServerUrl -isnot [string] -or
+        -not [uri]::TryCreate($defaults.defaultServerUrl, [UriKind]::Absolute, [ref]$url) -or
+        $url.Scheme -ne 'https' -or $url.UserInfo -or $url.Query -or $url.Fragment) {
+        throw 'Personal builds require defaults.json with only an HTTPS defaultServerUrl.'
+    }
+    $files += 'defaults.json'
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Get-VerifiedPythonArchive {
@@ -91,17 +110,17 @@ try {
         Assert-ReleaseFiles $backend $files
         Assert-ReleaseFiles (Join-Path $stage 'runtime') $runtimeFiles
 
-        & npx.cmd electron-builder --win nsis --x64 --publish never
+        & npx.cmd electron-builder --win nsis --x64 --publish never "-c.nsis.artifactName=$OutputName"
         if ($LASTEXITCODE -ne 0) { throw 'Electron NSIS build failed.' }
         # Builder's debug dump includes absolute paths from the build machine.
         [IO.File]::Delete((Join-Path $desktop 'dist\builder-debug.yml'))
         Assert-ReleaseFiles (Join-Path $packaged 'backend') $files
         Assert-ReleaseFiles (Join-Path $packaged 'runtime') $runtimeFiles
 
-        $output = Join-Path $dist $setup
+        $output = Join-Path $dist $OutputName
         $temp = Join-Path $dist ([IO.Path]::GetRandomFileName())
         try {
-            [IO.File]::Copy((Join-Path $desktop "dist\$setup"), $temp)
+            [IO.File]::Copy((Join-Path $desktop "dist\$OutputName"), $temp)
             if ([IO.File]::Exists($output)) {
                 [IO.File]::Replace($temp, $output, [System.Management.Automation.Language.NullString]::Value)
             } else {

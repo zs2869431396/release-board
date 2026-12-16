@@ -4,8 +4,8 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import secrets
-import threading
 import time
 from http.cookies import CookieError, SimpleCookie
 from http.server import ThreadingHTTPServer
@@ -20,7 +20,8 @@ from state_store import (ROOT, Busy, annotate_entry, append_requirement, delete_
 from sync_engine import (MAX_BYTES, board_state, merge_project_state, scrub_project_payload, select,
                          validate_payload)
 
-SESSION_TTL = 7 * 24 * 3600
+SESSION_TTL = 30 * 24 * 3600
+DEVICE_TTL = 90 * 24 * 3600
 COOKIE = "board_session"
 SYNC_PREFIX = "/api/sync/project/"
 
@@ -39,16 +40,193 @@ def summary(state):
                 devices=devices, versionToken=state["versionToken"])
 
 
+class AuthError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def username(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{2,40}", value.strip()):
+        raise AuthError(400, "账号名需为 2–40 个英文字母、数字、点、短横线或下划线。")
+    return value.strip()
+
+
+def password_hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), iterations=200_000).hex()
+
+
+def owner(name, password):
+    name = username(name)
+    if not isinstance(password, str) or not 6 <= len(password) <= 128:
+        raise AuthError(400, "密码长度需为 6–128 个字符。")
+    salt = secrets.token_hex(16)
+    return dict(username=name, salt=salt, passwordHash=password_hash(password, salt))
+
+
+def device_field(value, default):
+    if not isinstance(value, str) or len(value) > 128 or re.search(r"[\x00-\x1f\ud800-\udfff]", value):
+        raise AuthError(400, "设备信息无效。")
+    return value.strip() or default
+
+
+class Account:
+    """One transaction under the store lock. Reload even when another process owns the last write."""
+    def __init__(self, path, *, initialize=False):
+        self.path = path
+        self.now = int(time.time())
+        if initialize and not path.exists():
+            self.data = dict(user=None, signingSecret=secrets.token_hex(32), generation=1, sessions=[], browsers={})
+        else:
+            self.data = json.loads(path.read_text(encoding="utf-8"))
+        self.user = self.data["user"]
+        self.sessions = [s for s in self.data["sessions"] if s["expiresAt"] > self.now]
+        self.browsers = {key: expiry for key, expiry in self.data["browsers"].items() if expiry > self.now}
+        self.current = None
+        self.browser = None
+        self.legacy = False
+
+    def save(self):
+        self.data.update(user=self.user, sessions=self.sessions, browsers=self.browsers)
+        write_json(self.path, self.data)
+
+    def bootstrap(self):
+        name, password = os.environ.get("ADMIN_USERNAME"), os.environ.get("ADMIN_PASSWORD")
+        if not self.user and name and password:
+            try:
+                self.user = owner(name, password)
+            except AuthError as exc:
+                raise ValueError(str(exc)) from None
+            self.save()
+        elif not self.path.exists():
+            self.save()
+
+    def verify(self, password):
+        return (self.user and isinstance(password, str) and 6 <= len(password) <= 128
+                and hmac.compare_digest(password_hash(password, self.user["salt"]), self.user["passwordHash"]))
+
+    def sign(self, message):
+        return hmac.new(bytes.fromhex(self.data["signingSecret"]), message.encode(), hashlib.sha256).hexdigest()
+
+    def new_cookie(self):
+        expiry = self.now + SESSION_TTL
+        self.browser = secrets.token_hex(16)
+        self.browsers[self.browser] = expiry
+        message = f"{expiry}.{self.data['generation']}.{self.browser}"
+        return message + "." + self.sign(message)
+
+    def authenticate(self, headers, fallback):
+        values = headers.get_all("Authorization", [])
+        if values:
+            if len(values) != 1 or not values[0].startswith("Bearer "):
+                return False
+            token = values[0][7:].encode()
+            if fallback and hmac.compare_digest(token, fallback.encode()):
+                self.legacy = True
+                return True
+            digest = hashlib.sha256(token).hexdigest()
+            for session in self.sessions:
+                if hmac.compare_digest(digest, session["tokenHash"]):
+                    self.current = session
+                    # A local rename travels with the next authenticated request, including a device listing.
+                    name = unquote(headers.get("X-Board-Device-Name", ""))
+                    name = device_field(name, session["deviceName"])
+                    if session["lastSeenAt"] < self.now or name != session["deviceName"]:
+                        session.update(lastSeenAt=self.now, deviceName=name)
+                        self.save()
+                    return True
+            return False
+        try:
+            jar = SimpleCookie(headers.get("Cookie", ""))
+            message, signature = jar[COOKIE].value.rsplit(".", 1)
+            expiry, generation, nonce = message.split(".")
+            if (self.user and self.browsers.get(nonce) == int(expiry)
+                    and self.data["generation"] == int(generation)
+                    and hmac.compare_digest(self.sign(message), signature)):
+                self.browser = nonce
+                return True
+        except (CookieError, ValueError, TypeError, KeyError):
+            pass
+        return False
+
+    def revoke(self, session):
+        self.sessions.remove(session)
+        self.browsers.pop(session["browser"], None)
+
+    def login(self, body, setup):
+        password = body.get("password")
+        if setup:
+            if self.user:
+                raise AuthError(409, "此服务器已有账号，请直接登录。")
+            self.user = owner(body.get("username"), password)
+        else:
+            name = username(body.get("username"))
+            if not self.verify(password) or name.lower() != self.user["username"].lower():
+                raise AuthError(401, "账号或密码不正确。")
+        if type(body.get("issueToken", False)) is not bool:
+            raise AuthError(400, "设备登录选项无效。")
+        result = dict(ok=True, authenticated=True, username=self.user["username"])
+        cookie = self.new_cookie()
+        if body.get("issueToken"):
+            device = device_field(body.get("deviceId", ""), secrets.token_hex(16))
+            name = device_field(body.get("deviceName", ""), "桌面设备")
+            for old in list(self.sessions):
+                if old["deviceId"] == device:
+                    self.revoke(old)
+            token = "rbdev_" + secrets.token_urlsafe(32)
+            self.sessions.append(dict(id=secrets.token_hex(16), deviceId=device, deviceName=name,
+                                      tokenHash=hashlib.sha256(token.encode()).hexdigest(),
+                                      browser=self.browser, createdAt=self.now,
+                                      lastSeenAt=self.now, expiresAt=self.now + DEVICE_TTL))
+            result["token"] = token
+        self.save()
+        return result, cookie
+
+    def manage(self, method, route, body):
+        if method == "POST" and route == "/api/auth/logout":
+            if self.current:
+                self.revoke(self.current)
+            self.browsers.pop(self.browser, None)
+            self.save()
+            return dict(ok=True, authenticated=False), ""
+        if self.legacy or not self.user:
+            raise AuthError(403, "请使用账号登录后管理设备。")
+        if method == "POST" and route == "/api/auth/password":
+            if not self.verify(body.get("currentPassword")):
+                raise AuthError(400, "当前密码不正确。")
+            self.user = owner(self.user["username"], body.get("newPassword"))
+            self.data["generation"] += 1
+            self.browsers.clear()
+            self.sessions = [self.current] if self.current else []
+            cookie = self.new_cookie() if self.browser else None
+            self.save()
+            return dict(ok=True), cookie
+        if method == "GET" and route == "/api/auth/devices":
+            fields = ("id", "deviceId", "deviceName", "createdAt", "lastSeenAt")
+            return dict(ok=True, devices=[dict(select(s, fields), current=s is self.current)
+                                          for s in self.sessions]), None
+        if method == "POST" and route == "/api/auth/devices/revoke":
+            target = next((s for s in self.sessions if s["id"] == body.get("id")), None)
+            if not target:
+                raise AuthError(404, "设备已移除或不存在。")
+            self.revoke(target)
+            self.save()
+            return dict(ok=True), None
+        raise FileNotFoundError
+
+
 class CloudStore:
     """Serialize index and project transactions across threads and processes."""
-    def __init__(self, directory, token):
+    def __init__(self, directory, token=""):
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = self.root / ".projects.lock"
         self.index = self.root / "projects.json"
+        self.auth = self.root / "auth.json"
         self.token = token
         # Recover an interrupted index update from the authoritative project files.
         with exclusive(self.lock):
+            Account(self.auth, initialize=True).bootstrap()
             projects = [summary(self.read(p.parent.name)) for p in sorted(self.root.glob("*/state.json"))]
             if projects or self.index.exists():
                 self.write_index(projects)
@@ -99,10 +277,25 @@ class CloudStore:
         return self.save(merged)
 
     def create(self, body):
-        key = validate_project_id(body.get("id"))
+        name = body.get("name", body.get("id"))
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            raise ValueError("请输入项目名称。")
+        name = name.strip()
+        if body.get("id"):
+            key = validate_project_id(body["id"])
+        else:
+            base = scanner.project_id(name)[:80].rstrip("-")
+            try:
+                validate_project_id(base)
+            except ValueError:
+                base = "project-" + base
+            key, suffix = base, 2
+            while self.path(key).exists():
+                key = f"{base}-{suffix}"
+                suffix += 1
         if self.path(key).exists():
             raise ValueError("项目已存在。")
-        return self.sync(key, dict(projectId=key, projectName=body.get("name", key),
+        return self.sync(key, dict(projectId=key, projectName=name,
                                    **select(body, ("qaBranch", "mainBranch"))))
 
     def model(self, shared):
@@ -143,33 +336,13 @@ class CloudHandler(BaseHandler):
         # Request targets, including query parameters, can contain private identifiers.
         pass
 
-    def matches(self, value):
-        return isinstance(value, str) and hmac.compare_digest(value.encode(), self.server.token)
-
-    def bearer(self):
-        headers = self.headers.get_all("Authorization", [])
-        return len(headers) == 1 and headers[0].startswith("Bearer ") and self.matches(headers[0][7:])
-
-    def sign(self, message):
-        return hmac.new(self.server.token, message.encode(), hashlib.sha256).hexdigest()
-
-    def authenticated_cookie(self):
-        try:
-            jar = SimpleCookie(self.headers.get("Cookie", ""))
-            message, signature = jar[COOKIE].value.rsplit(".", 1)
-            expiry, nonce = message.split(".")
-            return (int(expiry) > time.time() and bool(nonce)
-                    and hmac.compare_digest(self.sign(message), signature))
-        except (CookieError, ValueError, TypeError, KeyError):
-            return False
-
     def https(self):
         return self.server.cookie_secure or self.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
-    def cookie(self, clear=False):
-        message = f"{int(time.time()) + SESSION_TTL}.{secrets.token_hex(16)}"
-        value = "" if clear else message + "." + self.sign(message)
-        attrs = f"; Path=/; HttpOnly; SameSite=Lax; Max-Age={0 if clear else SESSION_TTL}"
+    def cookie(self, value):
+        if value is None:
+            return None
+        attrs = f"; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL if value else 0}"
         return COOKIE + "=" + value + attrs + ("; Secure" if self.https() else "")
 
     def same_origin(self):
@@ -187,24 +360,23 @@ class CloudHandler(BaseHandler):
                 return False
         return True
 
-    def login(self, body):
+    def login(self, account, body, setup):
+        # Serialized with account creation so concurrent requests cannot overrun the limit.
         now, ip = time.monotonic(), self.client_address[0]
-        with self.server.login_lock:
-            failures = self.server.failures
-            for address in list(failures):
-                failures[address] = [t for t in failures[address] if t > now - 300]
-                if not failures[address]:
-                    del failures[address]
-            if len(failures.get(ip, [])) >= 10:
-                status = 429
-            elif self.matches(body.get("token")):
-                status = 200
-            else:
-                failures.setdefault(ip, []).append(now)
-                status = 401
-        if status == 200:
-            return self.reply(dict(ok=True, authenticated=True), cookie=self.cookie())
-        self.reply(dict(ok=False, error="登录尝试过多。" if status == 429 else "令牌无效。"), status)
+        failures = self.server.failures
+        for address in list(failures):
+            failures[address] = [t for t in failures[address] if t > now - 300]
+            if not failures[address]:
+                del failures[address]
+        if len(failures.get(ip, [])) >= 10:
+            raise AuthError(429, "登录尝试过多，请稍后再试。")
+        try:
+            result = account.login(body, setup)
+        except AuthError:
+            failures.setdefault(ip, []).append(now)
+            raise
+        failures.pop(ip, None)
+        return result
 
     def body(self, limit):
         lengths = self.headers.get_all("Content-Length", [])
@@ -245,30 +417,40 @@ class CloudHandler(BaseHandler):
                 return self.reply(dict(ok=True, mode="cloud", service="release-board-sync"))
             if not route.startswith("/api/"):
                 return self.static(route)
-            if route == "/api/auth/status":
-                return self.reply(dict(mode="cloud", authenticated=self.bearer() or self.authenticated_cookie()))
-        if method == "POST" and route == "/api/auth/login":
-            if (self.headers.get("Origin") or self.headers.get("Referer")) and not self.same_origin():
-                return self.reply(dict(error="来源无效。"), 403)
-            return self.login(self.body(65536))
         sync = route.startswith("/api/sync/")
-        if not self.bearer():
-            if sync or not self.authenticated_cookie():
-                return self.reply(dict(ok=False, error="需要登录。"), 401)
-            if method != "GET" and not self.same_origin():
-                return self.reply(dict(ok=False, error="需要同源请求。"), 403)
-        if method == "POST" and route == "/api/auth/logout":
-            return self.reply(dict(ok=True, authenticated=False), cookie=self.cookie(clear=True))
         body = self.body(MAX_BYTES if sync else 65536) if method != "GET" else {}
         query = parse_qs(url.query, keep_blank_values=True)
         if any(len(v) != 1 for v in query.values()):
             raise ValueError("查询参数重复。")
         store = self.server.store
         with exclusive(store.lock):
-            result = self.dispatch(store, route, {k: v[0] for k, v in query.items()}, body)
+            account = Account(store.auth)
+            result, cookie = self.authorized(account, route, {k: v[0] for k, v in query.items()}, body)
         if isinstance(result, str):
             return self.reply(result.encode(), content_type="text/plain; charset=utf-8")
-        return self.reply(result)
+        return self.reply(result, cookie=self.cookie(cookie))
+
+    def authorized(self, account, route, query, body):
+        method, store = self.command, self.server.store
+        if method == "POST" and route in ("/api/auth/setup", "/api/auth/login"):
+            browser = any(key in self.headers for key in ("Origin", "Referer", "Sec-Fetch-Site"))
+            if browser and not self.same_origin():
+                raise AuthError(403, "需要同源请求。")
+            return self.login(account, body, route == "/api/auth/setup")
+        authenticated = account.authenticate(self.headers, store.token)
+        if method == "GET" and route == "/api/auth/status":
+            name = account.user["username"] if authenticated and account.user else None
+            return dict(mode="cloud", authenticated=authenticated, setupRequired=not account.user, username=name), None
+        if not authenticated or (account.browser and route.startswith("/api/sync/")):
+            raise AuthError(401, "需要登录。")
+        if method != "GET" and account.browser and not self.same_origin():
+            raise AuthError(403, "需要同源请求。")
+        if route.startswith("/api/auth/"):
+            return account.manage(method, route, body)
+        if (account.current and route.startswith(SYNC_PREFIX) and method == "POST"
+                and "deviceId" in body and body["deviceId"] != account.current["deviceId"]):
+            raise AuthError(403, "设备信息不匹配，请重新登录。")
+        return self.dispatch(store, route, query, body), None
 
     def dispatch(self, store, route, query, body):
         method = self.command
@@ -319,6 +501,8 @@ class CloudHandler(BaseHandler):
             self.handle_request()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
+        except AuthError as exc:
+            self.reply(dict(ok=False, error=str(exc)), exc.status)
         except FileNotFoundError:
             self.reply(dict(ok=False, error="未找到项目或资源。"), 404)
         except Busy:
@@ -335,16 +519,14 @@ class CloudHandler(BaseHandler):
 
 def create_server(host=None, port=None, *, data_dir=None, token=None, cookie_secure=None):
     token = (os.environ.get("SYNC_TOKEN", "") if token is None else token).strip()
-    if len(token) < 16:
+    if token and len(token) < 16:
         raise ValueError("SYNC_TOKEN must contain at least 16 characters.")
     host = host or os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "18421")) if port is None else port
     store = CloudStore(data_dir or os.environ.get("DATA_DIR", "./cloud-data"), token)
     server = ThreadingHTTPServer((host, port), CloudHandler)
     server.store = store
-    server.token = token.encode()
     server.cookie_secure = os.environ.get("COOKIE_SECURE") == "1" if cookie_secure is None else cookie_secure
-    server.login_lock = threading.Lock()
     server.failures = {}
     return server
 

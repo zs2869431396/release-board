@@ -16,7 +16,6 @@ import winreg
 from zipfile import ZipFile
 
 from state_store import save_config, write_json
-from sync_engine import encode_pairing_code
 from tests.edge_smoke import sample_board
 from tests.setup_smoke import SETUP, free_port, ready, registration, request, shortcuts
 
@@ -52,6 +51,8 @@ def check_payload(resources):
     backend, runtime = resources / "backend", resources / "runtime/python"
     names = {"assets/app.ico", "LICENSE", "server.py", "sync_server.py", "sync_engine.py", "scanner.py",
              "state_store.py", "mcp_server.py", "board_cli.py", "static/board.js", "static/board.css", "static/index.html"}
+    if (backend / "defaults.json").exists():
+        names.add("defaults.json")
     assert {p.relative_to(backend).as_posix() for p in backend.rglob("*") if p.is_file()} == names
     for name in names:
         assert filecmp.cmp(backend / name, SETUP.parents[1] / name, shallow=False), name
@@ -69,7 +70,8 @@ def check_payload(resources):
 def prepare_workspace(root, resources, env):
     data = root / "workspace"
     data.mkdir()
-    port, token = free_port(), secrets.token_urlsafe()
+    port = free_port()
+    credentials = dict(username="Demo", password=secrets.token_urlsafe())
     board = sample_board(data)
     # Leave room for the live sync's recent sessions in the 760px overview.
     state = board.read()
@@ -92,18 +94,19 @@ def prepare_workspace(root, resources, env):
         server = start("server.py", RELEASE_BOARD_DATA_DIR=str(data))
         assert ready(server, port)["pid"] == server.pid
         remote = free_port()
-        cloud = start("sync_server.py", HOST="127.0.0.1", PORT=str(remote), SYNC_TOKEN=token,
-                      DATA_DIR=str(root / "cloud"))
-        ready(cloud, remote, "/api/sync/projects", token)
+        cloud = start("sync_server.py", HOST="127.0.0.1", PORT=str(remote), SYNC_TOKEN="",
+                      DATA_DIR=str(root / "cloud"), ADMIN_USERNAME="", ADMIN_PASSWORD="")
+        assert ready(cloud, remote, "/api/auth/status")["setupRequired"]
+        token = request(remote, "/api/auth/setup", dict(credentials, issueToken=True))["token"]
         request(remote, "/api/projects", dict(id="library", name="素材库"), token)
         request(remote, "/api/requirements", dict(title="整理素材标签"), token)
-        code = encode_pairing_code(f"http://127.0.0.1:{remote}", token)
-        result = request(port, "/api/sync/quick-connect", dict(code=code, deviceName="开发笔记本"))
-        assert result["ok"] and result["importedCount"] == 1
+        result = request(port, "/api/sync/login", dict(credentials, serverUrl=f"http://127.0.0.1:{remote}",
+                                                       deviceName="开发笔记本"))
+        assert result["ok"] and result["imported"] == 1
         assert request(port, "/api/state?project=library")["requirements"][0]["title"] == "整理素材标签"
         request(port, "/api/sync/config", dict(projects={"demo-app": True}))
         assert request(port, "/api/sync/now", dict(project="demo-app"))["ok"]
-        print("Local sync_server, rb-sync import and sample project sync OK.", flush=True)
+        print("Local sync_server, account login, import and sample project sync OK.", flush=True)
         return data, port
     finally:
         for process in running:

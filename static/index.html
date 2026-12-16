@@ -29,9 +29,17 @@
   <div id="login" hidden>
     <form id="loginForm" class="welcomePanel">
       <img src="/favicon.ico" width="48" height="48" alt="">
-      <h1>登录 Release Board 云端看板</h1>
-      <label><span class="label">访问令牌（Token）</span>
-        <input type="password" id="loginToken" autocomplete="current-password" placeholder="输入服务器的访问令牌" required>
+      <h1 id="loginHeading">登录 Release Board</h1>
+      <label><span class="label" id="loginNameLabel">账号</span>
+        <input id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"
+          maxlength="40" required placeholder="输入账号">
+      </label>
+      <label><span class="label">密码</span>
+        <input type="password" id="loginPassword" name="password" autocomplete="current-password" required
+          minlength="6" maxlength="128" placeholder="输入密码">
+      </label>
+      <label hidden><span class="label">确认密码</span>
+        <input type="password" id="loginConfirm" autocomplete="new-password" placeholder="再次输入密码">
       </label>
       <p id="loginError" class="error" role="alert" hidden></p>
       <button class="solid" id="loginButton">登录</button>
@@ -66,6 +74,8 @@
         <div id="stamp">正在读取…</div>
         <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
         <button id="theme"></button>
+        <div id="cloudUsername" class="identity" hidden></div>
+        <button id="accountSettings" data-icon="key" hidden>账号与安全</button>
         <button id="logout" data-icon="logout" hidden>退出登录</button>
       </div>
     </aside>
@@ -76,11 +86,11 @@
             <div>
               <img id="welcomeLogo" src="/favicon.ico" width="48" height="48" alt="Release Board">
               <h1 id="welcome">发布看板</h1>
-              <p>多电脑需求 · 分支 · AI 会话闭环</p>
+              <p>集中管理需求、分支和 AI 会话</p>
               <ul>
-                <li data-icon="tick">独立桌面程序，原生选择本地文件夹</li>
-                <li data-icon="tick">多台电脑自动汇总，关机也能看全</li>
-                <li data-icon="tick">按项目单独开关云同步，敏感项目留本地</li>
+                <li data-icon="tick">本地仓库直接打开，离线也能用</li>
+                <li data-icon="tick">多台电脑自动汇总工作进度</li>
+                <li data-icon="tick">按项目选择同步，私有项目留在本机</li>
               </ul>
               <div class="localCard">
                 <h2>只在这台电脑单独用？</h2>
@@ -90,33 +100,31 @@
           </div>
           <div class="welcomeConnect">
             <button id="welcomeTheme" aria-label="切换主题"></button>
-            <form id="connectForm" autocomplete="off">
+            <form id="connectForm">
               <div class="connectHeading">
-                <h2 data-icon="cloud">连接其他电脑的云同步</h2>
-                <p>在原电脑的「云同步设置」中复制换机连接码。</p>
+                <h2 data-icon="cloud"><span>登录账号，多设备自动同步</span></h2>
               </div>
-              <label><span class="label">换机连接码</span>
-                <span class="welcomeInput" data-icon="key">
-                  <input id="pairingCode" type="password" autocomplete="off" required placeholder="rb-sync://...">
-                </span>
-              </label>
-              <label><span class="label">这台电脑名称</span>
-                <span class="welcomeInput" data-icon="screen">
-                  <input id="firstDeviceName" placeholder="默认使用本机名称">
-                </span>
-              </label>
+              <div id="connectFields" class="credentialFields"></div>
               <p id="connectError" class="error" role="alert" hidden></p>
-              <button class="solid" id="quickConnect" data-icon="next"><span>一键连上并导入云端项目</span></button>
-              <button type="button" id="firstSync" data-icon="right">手动填写服务器地址与令牌</button>
+              <button class="solid" id="connectSubmit" data-icon="next"><span>登录并同步</span></button>
+              <button type="button" class="accountLink" id="connectMode">首次使用该服务器？创建新账号</button>
             </form>
+            <div id="connectedWelcome" hidden>
+              <h2 data-icon="cloud">已登录 · <span id="connectedName"></span></h2>
+              <p>选择本地项目文件夹，或从云端导入项目。</p>
+              <button type="button" class="solid" id="openAccount">管理同步与导入项目</button>
+            </div>
           </div>
         </div>
         <div id="welcomeCloud" class="welcomePanel" hidden>
           <img src="/favicon.ico" width="52" height="52" alt="">
-          <h1>欢迎使用 Release Board</h1>
-          <p>云端暂无项目</p>
-          <small>在电脑上为项目开启云同步后，就能在这里查看。</small>
-          <button id="emptyLogout" data-icon="logout">退出登录</button>
+          <h1>创建第一个项目</h1>
+          <p>从一个项目名称开始，记录需求和发布进度。</p>
+          <button id="firstCloudProject" class="solid">＋ 新建项目</button>
+          <div class="emptyAccount">
+            <button id="emptyAccount" data-icon="key"><span></span> · 账号与安全</button>
+            <button id="emptyLogout" data-icon="logout">退出登录</button>
+          </div>
         </div>
       </section>
       <header>
@@ -143,7 +151,7 @@
         <h2 id="projectHeading">添加项目</h2>
         <button type="button" aria-label="关闭" data-icon="close" id="closeProject"></button>
       </div>
-      <div>
+      <div data-local>
         <label class="label" for="repoPath">本地仓库路径</label>
         <div class="pathRow">
           <input id="repoPath" name="repoPath" placeholder="粘贴文件夹路径" required autofocus>
@@ -155,12 +163,12 @@
       <label id="projectAlias" hidden><span class="label">新项目代号</span>
         <input name="id" pattern="[a-z0-9\-]+" placeholder="小写英文字母、数字或短横线">
       </label>
-      <div class="pair">
+      <div class="pair" data-local>
         <label><span class="label">测试分支</span><input name="qaBranch" required></label>
         <label><span class="label">主分支</span><input name="mainBranch" required></label>
       </div>
-      <label><span class="label">我的提交署名</span><input name="ownerAuthors" placeholder="多个署名用逗号分隔，选填"></label>
-      <label class="checkLabel"><input type="checkbox" name="syncEnabled">开启此项目的云同步（默认关闭）</label>
+      <label data-local><span class="label">我的提交署名</span><input name="ownerAuthors" placeholder="多个署名用逗号分隔，选填"></label>
+      <label class="checkLabel" data-local><input type="checkbox" name="syncEnabled">开启此项目的云同步（默认关闭）</label>
       <p id="projectError" role="alert" hidden></p>
       <div class="dialogActions">
         <button type="button" id="deleteProject" hidden>移除当前项目</button>
@@ -169,52 +177,93 @@
       </div>
     </form>
   </dialog>
+  <template id="credentialTemplate">
+    <div class="serverHint" hidden>
+      <span></span> · <button type="button" class="changeServer">切换</button>
+    </div>
+    <label><span class="label">服务器地址</span>
+      <span class="welcomeInput" data-icon="cloud">
+        <input name="serverUrl" placeholder="board.example.com" spellcheck="false" inputmode="url"
+          autocapitalize="none" autocomplete="off" required>
+      </span>
+    </label>
+    <label><span class="label">账号</span>
+      <span class="welcomeInput" data-icon="user">
+        <input name="username" placeholder="输入账号" autocomplete="username" maxlength="40"
+          autocapitalize="none" spellcheck="false" required>
+      </span>
+    </label>
+    <label><span class="label">密码</span>
+      <span class="welcomeInput" data-icon="key">
+        <input type="password" name="password" placeholder="输入密码" autocomplete="current-password"
+          minlength="6" maxlength="128" required>
+      </span>
+    </label>
+    <label hidden><span class="label">确认密码</span>
+      <span class="welcomeInput" data-icon="key">
+        <input type="password" name="confirmation" autocomplete="new-password" placeholder="再次输入密码">
+      </span>
+    </label>
+  </template>
   <dialog id="syncDialog" aria-labelledby="syncHeading">
-    <form id="syncForm" autocomplete="off">
+    <form id="syncForm">
       <div class="dialogTop">
-        <h2 id="syncHeading" data-icon="cloud">云同步设置</h2>
+        <h2 id="syncHeading" data-icon="cloud"><span>账号与同步</span></h2>
         <button type="button" aria-label="关闭" data-icon="close" id="closeSync"></button>
       </div>
-      <label class="timer syncSwitch">启用云端跨电脑同步<input id="syncEnabled" type="checkbox" role="switch"><span></span></label>
-      <label><span class="label">本机设备名称</span>
-        <input id="deviceName" placeholder="公司电脑 / 家里电脑">
-      </label>
-      <details id="pairingPanel">
-        <summary data-icon="right">或粘贴连接码一键填入</summary>
-        <div class="pathRow">
-          <input id="syncCode" type="password" autocomplete="off" aria-label="换机连接码"
-            placeholder="粘贴换机连接码（rb-sync://...）">
-          <button type="button" id="pairSync" class="solid">一键连上并导入</button>
-        </div>
-        <small>将使用新连接同步已开启的项目，保留本机已有记录。</small>
-      </details>
-      <div class="pair">
-        <label><span class="label">同步服务器地址</span>
-          <input type="url" id="serverUrl" placeholder="https://board.example.com" spellcheck="false">
-        </label>
-        <label><span class="label">访问令牌（Token）</span>
-          <input type="password" id="syncToken" placeholder="输入访问令牌" autocomplete="new-password">
-        </label>
+      <fieldset id="syncFields" class="credentialFields" hidden disabled></fieldset>
+      <div id="accountHeader" hidden>
+        <span id="accountAvatar"></span>
+        <div><strong id="accountName"></strong><small id="accountHost"></small></div>
+        <button type="button" id="changePassword">修改密码</button>
+        <button type="button" id="signOut">退出登录</button>
       </div>
-      <div>
+      <label id="deviceLabel"><span class="label">本机设备名称</span>
+        <input id="deviceName" maxlength="128" autocomplete="off" placeholder="默认使用本机名称">
+      </label>
+      <div id="dialogLogin" hidden>
+        <button type="submit" class="solid" id="syncLogin">登录并同步</button>
+        <button type="button" class="accountLink" id="syncMode">首次使用该服务器？创建新账号</button>
+      </div>
+      <div id="projectSettings" hidden>
         <h3>选择哪些项目参与云同步</h3>
         <div id="syncProjects"></div>
       </div>
-      <details id="importPanel">
+      <details id="importPanel" hidden>
         <summary data-icon="right">从云端导入项目</summary>
         <div id="remoteProjects"></div>
       </details>
-      <div class="syncCopies">
-        <button type="button" id="copyPairing" class="outlined" data-icon="copy" hidden
-          title="连接码包含访问令牌，请只在自己的设备间传递">复制换机连接码</button>
-        <button type="button" id="copyMcp" class="outlined" data-icon="copy">复制 AI 接入指令</button>
-      </div>
+      <details id="devicesPanel" hidden>
+        <summary data-icon="right">已连接的设备</summary>
+        <div id="devices"></div>
+      </details>
       <p id="syncMessage" role="status" hidden></p>
-      <div class="dialogActions">
-        <button type="button" id="testSync">测试连接</button>
+      <div class="dialogActions" id="syncActions">
+        <button type="button" id="copyMcp" data-icon="copy">复制 AI 接入指令</button>
         <button type="button" id="syncNow" class="outlined" data-icon="refresh">立即同步</button>
         <button type="submit" class="solid" id="saveSync">保存设置</button>
       </div>
+    </form>
+  </dialog>
+  <dialog id="passwordDialog" aria-labelledby="passwordHeading">
+    <form id="passwordForm">
+      <div class="dialogTop">
+        <h2 id="passwordHeading">修改密码</h2>
+        <button type="button" aria-label="关闭" data-icon="close" id="closePassword"></button>
+      </div>
+      <input type="text" id="passwordUsername" autocomplete="username" hidden>
+      <label><span class="label">当前密码</span>
+        <input type="password" id="currentPassword" autocomplete="current-password" required>
+      </label>
+      <label><span class="label">新密码</span>
+        <input type="password" id="newPassword" autocomplete="new-password" required minlength="6" maxlength="128">
+      </label>
+      <label><span class="label">确认新密码</span>
+        <input type="password" id="newConfirm" autocomplete="new-password" required>
+      </label>
+      <p id="passwordError" class="error" role="alert" hidden></p>
+      <small>修改后，其他设备和浏览器需要重新登录。</small>
+      <button class="solid" id="savePassword">保存新密码</button>
     </form>
   </dialog>
   <dialog id="newReq" aria-labelledby="newReqHeading">

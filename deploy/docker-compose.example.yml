@@ -5,7 +5,12 @@ services:
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     environment:
-      SYNC_TOKEN: ${SYNC_TOKEN:?Set a strong SYNC_TOKEN outside the repository}
+      # By default, create the owner on the first private web visit, before exposing the service.
+      # Alternatively supply both environment variables for one-time initialization.
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Optional during migration of old Bearer clients only. Remove after signing in on each device.
+      # SYNC_TOKEN: ${SYNC_TOKEN:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-0}
     ports:
       - "127.0.0.1:18421:18421"

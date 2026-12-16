@@ -4,6 +4,7 @@ import json
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from state_store import ROOT, exclusive, save_config, write_json
 from tests.edge import edge
@@ -53,10 +54,11 @@ def exercise(page, root, screenshots):
             return [selector,[el.scrollWidth,el.clientWidth,el.scrollHeight,el.clientHeight]];
           }))""")
         assert all(sw <= w and sh <= h for sw, w, sh, h in sizes.values()), sizes
-        if name == "onboarding":
+        if name.startswith("onboarding"):
             assert js("one('.welcomeIntro').getBoundingClientRect().right <= one('#connectForm').getBoundingClientRect().left")
-            assert js("one('#welcomeLogo').naturalWidth && one('#firstDeviceName').value==='开发笔记本'")
-            bounds = js("""['#welcomeLogo','#firstProject','#pairingCode','#firstDeviceName','#quickConnect','#firstSync']
+            assert js("one('#welcomeLogo').naturalWidth && visible('#connectFields [name=username]')")
+            bounds = js("""['#welcomeLogo','#firstProject','#connectFields [name=username]','#connectFields [name=password]',
+              '#connectFields [name=serverUrl]','#connectFields [name=confirmation]','#connectSubmit','#connectMode'].filter(visible)
               .map(s=>{const r=one(s).getBoundingClientRect();return [r.left,r.top,r.right,r.bottom]})""")
             assert all(0 <= x < right <= sizes["html"][1] and 36 <= y < bottom <= sizes["html"][3]
                        for x, y, right, bottom in bounds), bounds
@@ -72,19 +74,46 @@ def exercise(page, root, screenshots):
             page.screenshot(screenshots / (label + ".png"))
 
     fresh, demo = root / "first", root / "demo"
-    with instance(fresh) as welcome, instance(demo) as workspace:
+    with patch("state_store.ROOT", root), instance(fresh) as welcome, instance(demo) as workspace:
         write_json(fresh / "config.json", dict(projects=[], sync=dict(deviceName="开发笔记本")))
         resize(860, 560)
         page.open(welcome + "?desktopPreview=1")
-        until("visible('#titleSync') && visible('#quickConnect')")
+        until("visible('#titleSync') && visible('#connectSubmit')")
         assert js("one('#titleSyncLabel').innerText==='仅本地'")
-        for theme in ("light", "dark"):
-            resize(860, 560)
-            check_layout("onboarding", theme)
-            resize(1160, 760)
-            check_layout("onboarding", theme, capture=False)
-            if theme == "light":
-                click("#welcomeTheme")
+        for personal in (False, True):
+            if personal:
+                write_json(root / "defaults.json", dict(defaultServerUrl="https://board.example.com"))
+                page.open(welcome + "?desktopPreview=1")
+                until("visible('#connectFields .serverHint')")
+                assert "board.example.com" in js("one('#connectFields .serverHint').innerText")
+                assert not js("visible('#connectFields [name=serverUrl]')")
+            else:
+                assert js("visible('#connectFields [name=serverUrl]')")
+            name = "onboarding-default" if personal else "onboarding"
+            for theme in ("light", "dark"):
+                resize(860, 560)
+                check_layout(name, theme)
+                click("#connectMode")
+                assert js("visible('#connectFields [name=confirmation]')")
+                check_layout(name + "-setup", theme, capture=theme == "light")
+                resize(1160, 760)
+                check_layout(name + "-setup", theme, capture=False)
+                click("#connectMode")
+                check_layout(name, theme, capture=theme == "light")
+                if theme == "light" or not personal:
+                    click("#welcomeTheme")
+        resize(860, 560)
+        click("#titleSync")
+        until("visible('#syncFields .serverHint')")
+        assert not js("visible('#syncFields [name=serverUrl]')")
+        click("#syncMode")
+        assert js("one('#syncDialog').scrollHeight <= one('#syncDialog').clientHeight")
+        click("#closeSync")
+        click("#connectFields .changeServer")
+        assert js("visible('#connectFields [name=serverUrl]') && one('#connectFields [name=serverUrl]').value === 'https://board.example.com'")
+        click("#connectMode")
+        check_layout("onboarding-switch", "dark", capture=False)
+        click("#connectMode")
         resize(390, 844)
         assert js("!visible('.app-titlebar') && one('.welcomeIntro').getBoundingClientRect().bottom <= "
                   "one('#connectForm').getBoundingClientRect().top")
