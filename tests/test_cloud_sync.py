@@ -1,14 +1,16 @@
 """End-to-end sync tests. Each board, checkout and cloud store lives under one disposable root."""
+import base64
 import io
 import json
 import secrets
 import socket
+import sys
 import tempfile
 import threading
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -18,9 +20,42 @@ import mcp_server
 import server
 import sync_server
 from state_store import Board, Locked, ROOT, load_config, normalize_config, write_json
-from sync_engine import SyncClient, merge_project_state, scrub_project_payload, sync_project
+from sync_engine import (SyncClient, decode_pairing_code, encode_pairing_code, merge_project_state,
+                         quick_connect, scrub_project_payload, sync_project)
 from tests.test_release_board import facts
 from tests.test_v2 import git, make_repo
+
+
+class PairingCodeTests(unittest.TestCase):
+    def test_compact_pairing_roundtrip_and_scrubbing(self):
+        token = secrets.token_urlsafe()
+        url = "https://example.org:8443/board"
+        code = encode_pairing_code(" " + url + "// ", token)
+        self.assertRegex(code, r"^rb-sync://[A-Za-z0-9_-]+$")
+        raw = base64.urlsafe_b64decode(code.removeprefix("rb-sync://") + "==")
+        self.assertEqual(raw, json.dumps(dict(v=1, u=url, t=token), separators=(",", ":")).encode())
+        self.assertEqual(decode_pairing_code(code), dict(serverUrl=url, token=token))
+        clean = scrub_project_payload(dict(entries={"work": dict(note="连接码 " + code)}))
+        self.assertNotIn(code, json.dumps(clean))
+
+    def test_missing_or_malformed_pairing_fields(self):
+        token = secrets.token_urlsafe()
+        url = "http://localhost:8080"
+        invalid = [(u, token) for u in (None, 1, "", "file:///x", "https://", "https://a:b@example.org",
+                                         url + "?x", url + "#test", "https://bad port", "http://x:65536")]
+        invalid += [(url, t) for t in (None, 1, "", " " * 16, token[:15], token + "\r\nX")]
+        values = [[], None, {}, dict(v=2, u=url, t=token), dict(v=True, u=url, t=token)]
+        for u, t in invalid:
+            with self.assertRaises(ValueError):
+                encode_pairing_code(u, t)
+            values.append(dict(v=1, u=u, t=t))
+        codes = [None, 1, "", url, "rb-sync://", "rb-sync://_", "rb-sync://$!", "rb-sync://AA",
+                 encode_pairing_code(url, token) + "="]
+        for value in values:
+            codes.append("rb-sync://" + base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("="))
+        for code in codes:
+            with self.assertRaisesRegex(ValueError, "^连接码格式无效，请重新从已配置的电脑复制。$"):
+                decode_pairing_code(code)
 
 
 class MergeTests(unittest.TestCase):
@@ -153,6 +188,84 @@ class CloudTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(board_cli.main([*args, "--json"], board=board), 0)
         return json.loads(out.getvalue())
+
+    def test_quick_connect_preserves_registered_and_retained_projects(self):
+        board = self.device("local")
+        board.create_requirement(dict(title="本机编辑"))
+        original = board.path.read_bytes()
+        retained = board.root / "data" / "retained" / "state.json"
+        retained.parent.mkdir()
+        retained.write_bytes(b"untouched")
+        for key in ("demo", "private", "retained", "new"):
+            self.remote.store.create(dict(id=key, name=key))
+        code = encode_pairing_code(self.url, self.token)
+        result = quick_connect(board.root, code, device_name="  书房  ")
+        self.assertEqual(result, dict(ok=True, projectCount=4, importedCount=1, deviceName="书房", serverUrl=self.url))
+        current = load_config(board.root)
+        self.assertEqual(current["projects"][:2], board.settings["projects"])
+        self.assertEqual(current["sync"]["deviceId"], "local")
+        self.assertEqual(current["defaultProjectId"], "demo")
+        self.assertTrue(Board(board.root, project="new").sync_enabled)
+        self.assertEqual(quick_connect(board.root, code)["importedCount"], 0)
+        self.assertEqual(board.path.read_bytes(), original)
+        self.assertEqual(retained.read_bytes(), b"untouched")
+
+    def test_quick_connect_rejects_errors_without_changing_config(self):
+        board = self.device("local")
+        original = (board.root / "config.json").read_bytes()
+        for code in ("invalid", encode_pairing_code(self.url, self.token + "bad")):
+            result = quick_connect(board.root, code)
+            self.assertFalse(result["ok"])
+            self.assertNotIn(self.token, result["error"])
+            self.assertEqual((board.root / "config.json").read_bytes(), original)
+
+    def test_local_pairing_api_first_run_import_and_no_credential_logs(self):
+        source = self.start(server.create_server(self.device("old"), port=0))
+        new = self.root / "new"
+        new.mkdir()
+        target = self.start(server.create_server(root=new, port=0))
+        self.request("/api/sync/pairing-code", {}, target=target, status=400)
+        project = self.remote.store.create(dict(id="demo", name="示例"))
+        self.remote.store.edit(project, "POST", "/api/requirements/create", dict(title="记录"))
+        for body in ({}, dict(code=1), dict(code="bad"), dict(code="bad", importAll=1)):
+            self.request("/api/sync/quick-connect", body, target=target, status=400)
+        self.assertFalse((new / "config.json").exists())
+        with redirect_stderr(io.StringIO()) as log:
+            issued = self.request("/api/sync/pairing-code", {}, target=source)
+            self.assertTrue(issued["ok"])
+            code = issued["code"]
+            self.assertEqual(decode_pairing_code(code), dict(serverUrl=self.url, token=self.token))
+            result = self.request("/api/sync/quick-connect", dict(code=code, importAll=False), target=target)
+            self.assertEqual(result, dict(ok=True, projectCount=1, importedCount=0, serverUrl=self.url,
+                                          deviceName=socket.gethostname()))
+            self.assertTrue(self.request("/api/state", target=target)["empty"])
+            result = self.request("/api/sync/quick-connect", dict(code=code, deviceName="新电脑"), target=target)
+            self.assertEqual(result, dict(ok=True, projectCount=1, importedCount=1, serverUrl=self.url,
+                                          deviceName="新电脑"))
+            self.assertEqual(self.request("/api/state", target=target)["requirements"][0]["title"], "记录")
+        self.assertNotIn(code, log.getvalue())
+        self.assertNotIn(self.token, log.getvalue())
+        self.assertTrue(load_config(new)["sync"]["enabled"])
+
+    def test_mcp_paths_and_local_only_routes(self):
+        board = self.device("with spaces")
+        local = self.start(server.create_server(board, port=0))
+        self.assertEqual(self.request("/api/mcp-info", target=local)["pythonPath"], sys.executable)
+        bundled = board.root / "runtime" / "python" / "python.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.touch()
+        info = self.request("/api/mcp-info", target=local)
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["pythonPath"], str(bundled))
+        self.assertEqual(info["scriptPath"], str(board.root / "mcp_server.py"))
+        self.assertEqual(info["command"], f'"{bundled}" "{info["scriptPath"]}"')
+        self.assertIn(info["command"], info["prompt"])
+        self.assertIn("release-board", info["prompt"])
+        self.assertNotIn(self.token, json.dumps(info))
+        for path, body in (("/api/mcp-info", None), ("/api/sync/pairing-code", {}),
+                           ("/api/sync/quick-connect", {"code": "invalid"})):
+            self.request(path, body, target=local, headers={"Origin": "https://example.org"}, status=403)
+            self.request(path, body, headers=self.auth, status=404)
 
     def test_two_devices_concurrent_edits_locks_history_and_deletion(self):
         a, b = self.device("A"), self.device("B")

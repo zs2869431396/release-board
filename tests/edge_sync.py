@@ -72,7 +72,7 @@ def sample(root, remote, token):
     return desktop
 
 
-def exercise(page, local, remote, token, screenshots):
+def exercise(page, local, remote, token, screenshots, fresh):
     errors, requests = [], []
 
     def observe(method, params):
@@ -128,7 +128,7 @@ def exercise(page, local, remote, token, screenshots):
     def layout(name=None):
         js("""(async()=>{await document.fonts.ready;await Promise.all(document.getAnimations()
            .filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})))})()""")
-        overflow = js("""['html','body','.sidebar','main','header','#tools','#content','#drawer',
+        overflow = js("""['html','body','.sidebar','main','header','#tools','#content','#drawer','#onboarding','#welcomeLocal',
           '#detail','#syncDialog','#newReq','#login','#loginForm'].filter(s=>
             visible(s) && one(s).scrollWidth>one(s).clientWidth)""")
         assert not overflow and not errors, (name, overflow, errors)
@@ -144,6 +144,7 @@ def exercise(page, local, remote, token, screenshots):
     assert not js("one('[name=syncEnabled]').checked")
     click("#cancelProject")
     click("#syncSettings")
+    until("!visible('#copyPairing') && visible('#copyMcp')")
     click("#syncEnabled")
     fill("#serverUrl", remote)
     fill("#syncToken", token)
@@ -154,6 +155,12 @@ def exercise(page, local, remote, token, screenshots):
     until("one('#syncToken').placeholder.includes('已保存') && !one('#syncToken').value")
     click("#syncNow")
     until("one('#syncStatus').textContent.includes('已同步')")
+    click("#copyPairing")
+    until("copied.startsWith('rb-sync://') && one('#toast').innerText.includes('已复制连接码')")
+    code = js("copied")
+    click("#copyMcp")
+    until("copied.includes('release-board') && copied.includes('mcp_server.py') && visible('#toast')")
+    assert token not in js("copied")
     click("#importPanel summary")
     until("visible('[data-import=reports]')")
     assert js("one('#syncProjects').innerText.includes('仅本地，不上传') && one('#syncProjects').innerText.includes('已开启云同步')")
@@ -176,6 +183,28 @@ def exercise(page, local, remote, token, screenshots):
     click("#weekly")
     until("copied.includes('按月汇总进度')")
 
+    page.open(fresh)
+    until("visible('#quickConnect') && one('#firstDeviceName').value==='书房电脑'")
+    assert js("one('#pairingCode').type==='password' && !visible('.sidebar')")
+    layout("onboarding-quick-connect")
+    for width in (320, 390):
+        page.call("Emulation.setDeviceMetricsOverride", width=width, height=844, deviceScaleFactor=1, mobile=True)
+        layout()
+    page.call("Emulation.setDeviceMetricsOverride", width=1140, height=840, deviceScaleFactor=1, mobile=False)
+    fill("#pairingCode", code)
+    click("#quickConnect")
+    until("visible('#syncSettings') && one('#toast').innerText.includes('导入 2 个项目')")
+    assert js("!one('#pairingCode').value && one('#projectSelect').options.length===2")
+    click("#theme")
+    click("#syncSettings")
+    until("visible('#copyPairing') && visible('#copyMcp') && !one('#pairingPanel').open && !visible('#toast')")
+    layout("sync-modal-pairing")
+    click("#pairingPanel summary")
+    fill("#syncCode", code)
+    click("#pairSync")
+    until("!visible('#syncDialog') && one('#toast').innerText.includes('导入 0 个项目')")
+    assert js("!one('#syncCode').value && one('#projectSelect').options.length===2")
+
     page.open(remote)
     until("visible('#loginToken')")
     assert js("one('#loginToken').type==='password' && !visible('.sidebar')")
@@ -187,6 +216,7 @@ def exercise(page, local, remote, token, screenshots):
     click("#loginButton")
     until("visible('.cloudBadge') && visible('#logout')")
     assert js("!visible('#syncSettings') && !visible('#refresh') && !visible('#addProject')")
+    assert js("!visible('#quickConnect') && !visible('#copyPairing') && !visible('#copyMcp')")
     click("#theme")
     for width in (320, 768):
         mobile(width)
@@ -239,9 +269,14 @@ def main():
         cloud = sync_server.create_server("localhost", 0, data_dir=root / "cloud", token=token, cookie_secure=False)
         with serving(cloud) as remote:
             desktop = sample(root, remote, token)
-            with serving(server.create_server(root=desktop, port=0)) as local, edge(root / "profile") as page:
+            fresh = root / "new"
+            fresh.mkdir()
+            write_json(fresh / "config.json", dict(projects=[], sync=dict(deviceName="书房电脑")))
+            with (serving(server.create_server(root=desktop, port=0)) as local,
+                  serving(server.create_server(root=fresh, port=0)) as new_pc, edge(root / "profile") as page):
                 print(page.call("Browser.getVersion")["product"], flush=True)
-                exercise(page, local, remote, token, screenshots)
+                exercise(page, local, remote, token, screenshots, new_pc)
+                assert len(load_config(fresh)["projects"]) == 2
                 assert [p["syncEnabled"] for p in load_config(desktop)["projects"]] == [True, False, True]
                 assert {p["id"] for p in cloud.store.projects()} == {"docs", "reports"}
 

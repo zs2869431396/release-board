@@ -97,13 +97,37 @@ main {min-width:0;flex:1;display:flex;flex-direction:column}
 .welcomePanel h1 {margin:19px 0 7px;font-size:clamp(20px,4vw,25px);letter-spacing:-.5px}
 .welcomePanel p {color:var(--body);font-size:15px}
 .welcomePanel small {display:block;font-size:12px;color:var(--muted)}
-#firstProject {margin:26px 0 20px;padding:11px 24px;font-size:14px;border-radius:9px}
+.onboarding:not(.cloud) .welcomePanel {width:min(100%,480px);padding:0;background:none;border:0;box-shadow:none}
+#onboarding {grid-template-columns:minmax(0,1fr)}
+#welcome {margin:12px 0 26px}
+#welcomeLocal {display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.welcomeCard {text-align:left;padding:24px 26px;background:var(--surface);border-radius:14px;
+  border:1px solid var(--border);box-shadow:0 5px 25px #00000008}
+.welcomeCard h2 {color:var(--ink);font-size:16px;gap:10px}
+.welcomeCard h2 svg {width:20px;height:20px;color:var(--blue)}
+#connectForm {display:grid;gap:17px;grid-template-columns:minmax(0,1fr)}
+#connectForm p {margin-top:-10px;font-size:13px;color:var(--muted)}
+#connectForm input,#quickConnect,#firstProject {height:42px;border-radius:8px;font-size:14px}
+#connectForm input {padding-inline:12px}
+#connectForm .label {font-size:13px;color:var(--body)}
+#quickConnect {margin-top:3px}
+.localCard {display:flex;align-items:center;justify-content:space-between;gap:14px;padding-block:20px}
+.localCard h2 {font-size:15px}
+.localCard h2 svg {color:var(--muted)}
+#firstProject {height:38px;font-size:13px}
 #firstSync,#emptyLogout {margin-top:16px;padding:8px 12px;color:var(--body)}
+#firstSync {justify-self:center;margin-top:0;color:var(--muted);font-size:12px}
+@media(max-width:510px){
+  #onboarding {padding:16px}
+  .welcomeCard {padding:20px 16px}
+  .welcomeCard h2 {font-size:14px;gap:7px}
+  .localCard {display:grid}
+}
 #loginForm {width:min(100%,394px);padding:34px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
 #loginForm img {justify-self:center}
 #loginForm h1 {margin:0;font-size:20px}
 #loginForm input,#loginButton {height:44px;font-size:14px}
-#loginForm .error,#syncForm .error {color:var(--red);font-size:12px;text-align:left}
+#loginForm .error,#syncForm .error,#connectForm .error {color:var(--red);font-size:12px;text-align:left}
 header,.sectionHead,.drawerTop,.line,.textRow,#tools,#tools label,.label,.copyBtns,.checkLabel {display:flex;align-items:center}
 header,.sectionHead,.drawerTop {justify-content:space-between}
 header {border-bottom:1px solid var(--border);padding:0 30px;gap:12px;min-height:64px;flex-wrap:wrap}
@@ -181,6 +205,7 @@ code {font:12px/1.6 Consolas,monospace}
 .record {padding:9px 0;border-top:1px solid var(--line);color:var(--body);line-height:1.65}
 .record code {margin-right:7px;color:var(--muted)}
 #toast {position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);
+  width:max-content;max-width:90vw;
   z-index:6;border-radius:8px;padding:8px 15px;font-size:12px;box-shadow:0 4px 25px #0002}
 
 /* Requirements share the board's type, separators, controls and side panel. */
@@ -257,11 +282,11 @@ dialog form {display:grid;grid-template-columns:minmax(0,1fr);padding:22px 24px;
 .pills button {border:1px solid var(--border);border-radius:6px;padding:4px 11px;font-size:12px;color:var(--muted);
   max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .pills button[aria-pressed=true] {background:var(--selected);color:var(--ink);border-color:var(--faint)}
-dialog form :is(input:not([type=radio],[type=checkbox]),select,textarea),#loginForm input,#drawer.requirement :is(input,select,textarea) {
+dialog form :is(input:not([type=radio],[type=checkbox]),select,textarea),#loginForm input,#connectForm input,#drawer.requirement :is(input,select,textarea) {
   display:block;width:100%;min-width:0;padding:7px 9px;border:1px solid var(--border);
   background:var(--bg);border-radius:6px;outline:none;line-height:1.5}
 #reqForm textarea {resize:vertical}
-dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requirement :is(input,select,textarea):focus {border-color:var(--muted)}
+dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm input:focus,#drawer.requirement :is(input,select,textarea):focus {border-color:var(--muted)}
 #drawer.requirement {width:392px;flex-basis:392px}
 #drawer.requirement #context {letter-spacing:.3px;font-size:12px;color:var(--muted)}
 .requirement #detail {padding:18px 21px;gap:clamp(11px,1.65vh,17px)}
@@ -303,9 +328,9 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requ
 /* Shared device snapshots and local sync settings. */
 .deviceSection {margin-top:var(--gap)}
 .deviceSection summary {display:flex}
-.deviceSection summary>svg,#importPanel summary svg {color:var(--muted);width:14px}
-.deviceSection[open] summary>svg,#importPanel[open] summary svg {transform:rotate(90deg)}
-.deviceSection summary:hover h2,#importPanel summary:hover {color:var(--ink)}
+.deviceSection summary>svg,#syncForm summary svg {color:var(--muted);width:14px}
+.deviceSection[open] summary>svg,#syncForm [open] summary svg {transform:rotate(90deg)}
+.deviceSection summary:hover h2,#syncForm summary:hover {color:var(--ink)}
 [data-page=overview] .deviceSection>div {max-height:178px;overflow:auto;scrollbar-width:thin}
 .deviceRow,.remoteRow {display:flex;align-items:center;gap:16px;min-height:43px;padding:6px 5px;
   font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
@@ -316,7 +341,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requ
 .deviceRow time {width:auto}
 #syncDialog {width:min(550px,94vw)}
 #syncForm {gap:15px}
-#syncForm h3,#importPanel summary {font-size:13px;font-weight:600;color:var(--body)}
+#syncForm h3,#syncForm summary {font-size:13px;font-weight:600;color:var(--body)}
 #syncForm .pair {grid-template-columns:repeat(2,minmax(0,1fr))}
 #syncForm :is(input:not([type=checkbox]),.outlined) {background:var(--bg)}
 #syncForm .syncSwitch {padding:10px 12px;background:var(--soft);border-radius:7px;color:var(--ink);font-size:13px}
@@ -331,7 +356,14 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requ
 .remoteRow {padding-inline:3px;gap:12px}
 .remoteRow span {white-space:nowrap}
 .remoteRow:last-child {border:none}
-#importPanel summary {display:flex;gap:6px;align-items:center}
+#syncForm summary {display:flex;gap:6px;align-items:center}
+#syncForm #pairingPanel summary {font-size:12px;font-weight:500;color:var(--muted)}
+#pairingPanel .pathRow {margin:9px 0 5px}
+#pairingPanel small {color:var(--muted);font-size:12px}
+#pairSync {padding:8px 12px;font-size:12px}
+.syncCopies {display:flex;gap:10px;flex-wrap:wrap}
+.syncCopies button {flex:1;padding:9px}
+#syncForm .outlined:hover {background:var(--soft)}
 #syncMessage {font-size:12px;color:var(--green);overflow-wrap:anywhere}
 #syncForm .dialogActions {gap:12px}
 #syncForm .dialogActions button {font-size:12px;padding:8px 12px}
@@ -379,7 +411,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requ
   header {padding:12px 16px;gap:8px}
   #tools {gap:8px;flex:1 0 100%}
   #tools :is(button,label),nav button,.foot button,.sectionHead,dialog button,#detail button,
-  .reqOverview button,.reqFilters button,#close,#reqForm .seg label,#importPanel summary,.timer,.checkLabel {min-height:44px}
+  .reqOverview button,.reqFilters button,#close,#reqForm .seg label,#syncForm summary,.timer,.checkLabel {min-height:44px}
   #tools button,#addReq {flex:1;padding-inline:6px}
   #tools button svg {display:none}
   #searchBox {flex:1 0 100%}
@@ -417,6 +449,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requ
   #drawer.requirement :is(input,select),dialog :is(input:not([type=checkbox],[type=radio]),select) {min-height:44px}
   dialog form,#loginForm {padding:16px;gap:12px}
   #syncForm .pair {grid-template-columns:1fr}
+  #pairingPanel .pathRow {display:grid;grid-template-columns:minmax(0,1fr)}
   .dialogActions {gap:6px;flex-wrap:wrap}
   .dialogActions span {display:none}
   #reqForm .dialogActions {justify-content:end}

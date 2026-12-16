@@ -10,8 +10,9 @@ from scanner import ScanError, detect_project
 from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, empty_state, load_config,
                          project_list, public_sync, remove_project, render, render_requirements,
                          render_weekly_report, safe, view)
-from sync_engine import (BackgroundSync, import_remote_project, list_remote_projects, save_sync_config,
-                         sync_all, sync_config, sync_project, test_connection, updated_options)
+from sync_engine import (BackgroundSync, encode_pairing_code, import_remote_project, list_remote_projects,
+                         quick_connect, save_sync_config, sync_all, sync_config, sync_project, test_connection,
+                         updated_options)
 
 STATIC = {
     "/": ("static/index.html", "text/html; charset=utf-8"),
@@ -19,6 +20,16 @@ STATIC = {
     "/board.js": ("static/board.js", "text/javascript; charset=utf-8"),
     "/favicon.ico": ("assets/app.ico", "image/x-icon"),
 }
+
+
+def mcp_info(root):
+    bundled = root / "runtime" / "python" / "python.exe"
+    python = str(bundled) if bundled.is_file() else sys.executable
+    script = str(root / "mcp_server.py")
+    command = f'"{python}" "{script}"'
+    prompt = (f"请在当前 AI 客户端为我注册名为 release-board 的用户级 MCP 服务，"
+              f"使用 stdio 方式，启动命令为 {command}，然后验证工具列表。")
+    return dict(ok=True, pythonPath=python, scriptPath=script, command=command, prompt=prompt)
 
 
 class BaseHandler(BaseHTTPRequestHandler):
@@ -74,6 +85,8 @@ class Handler(BaseHandler):
         if self.command == "GET":
             if route == "/api/auth/status":
                 return self.reply(dict(mode="local", authenticated=True))
+            if route == "/api/mcp-info":
+                return self.reply(mcp_info(root))
             if route == "/api/health":
                 tokens = {p["id"]: Board(root, settings, project=p["id"]).read()["versionToken"]
                           for p in settings["projects"]}
@@ -110,6 +123,19 @@ class Handler(BaseHandler):
             body = json.loads(self.rfile.read(size).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象。")
+            if route == "/api/sync/pairing-code":
+                sync = settings.get("sync", SYNC_DEFAULTS)
+                try:
+                    code = encode_pairing_code(sync["serverUrl"], sync["token"])
+                except ValueError:
+                    return self.reply(dict(ok=False, error="请先保存有效的同步地址和访问令牌。"), 400)
+                return self.reply(dict(ok=True, code=code))
+            if route == "/api/sync/quick-connect":
+                if body.keys() - {"code", "deviceName", "importAll"}:
+                    raise ValueError("连接选项无效。")
+                result = quick_connect(root, body.get("code"), device_name=body.get("deviceName", ""),
+                                       import_all=body.get("importAll", True))
+                return self.reply(result, 200 if result["ok"] else 400)
             if route == "/api/projects/detect":
                 if body.keys() != {"repoPath"}:
                     raise ValueError("请提供仓库路径。")
@@ -197,8 +223,33 @@ def create_server(board=None, port=None, *, root=None):
     return server
 
 
+def watch_installer_stop(server):
+    """Let a per-user Windows upgrade drain HTTP requests without exposing a stop API."""
+    import ctypes
+    import threading
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.restype = ctypes.c_void_p
+    handle = kernel.CreateEventW(None, True, False, f"Local\\ReleaseBoard-Stop-{os.getpid()}")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def wait():
+        event = ctypes.c_void_p(handle)
+        try:
+            if kernel.WaitForSingleObject(event, -1) == 0:
+                server.shutdown()
+        finally:
+            kernel.CloseHandle(event)
+
+    server.daemon_threads = False
+    threading.Thread(target=wait, daemon=True).start()
+
+
 if __name__ == "__main__":
     with create_server() as server:
+        if os.name == "nt":
+            watch_installer_stop(server)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

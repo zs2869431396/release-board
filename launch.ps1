@@ -1,6 +1,17 @@
 $ErrorActionPreference = 'Stop'
 function Find-ReleaseBoardPython {
     param([string]$Root = $PSScriptRoot, [switch]$Console)
+    # The verified embedded distribution is self-contained, including the app's import path.
+    $runtime = Join-Path $Root 'runtime\python'
+    if (Test-Path -LiteralPath (Join-Path $runtime 'python312._pth') -PathType Leaf) {
+        foreach ($name in 'pythonw.exe', 'python.exe') {
+            if ($Console -and $name -eq 'pythonw.exe') { continue }
+            $exe = Join-Path $runtime $name
+            if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                return [pscustomobject]@{ Executable = $exe; Prefix = '' }
+            }
+        }
+    }
     $candidates = @(
         Join-Path $Root 'runtime\python\pythonw.exe'
         Join-Path $Root 'runtime\python\python.exe'
@@ -72,7 +83,8 @@ try {
     if (-not (Test-ReleaseBoardHealth)) {
         $python = Find-ReleaseBoardPython
         if (-not $python) { throw 'Release Board needs Python 3.12 or newer. Run install.cmd to set it up.' }
-        Start-Process -FilePath $python.Executable -WorkingDirectory $root -ArgumentList ($python.Prefix + 'server.py') -WindowStyle Hidden
+        $server = Join-Path $root 'server.py'
+        Start-Process -FilePath $python.Executable -WorkingDirectory $root -ArgumentList ($python.Prefix + '-B "' + $server + '"') -WindowStyle Hidden
         $watch = [Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 130

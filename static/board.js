@@ -66,6 +66,8 @@ const power=vm=>vm.powerState==="VM running"?"运行中":
 const gap=lag=>lag==null?"暂时无法核对版本":lag?`差 ${lag} 次更新`:"已是最新";
 function toast(message, error=false) {
   clearTimeout(timer);
+  // A modal dialog sits above the rest of the document, including fixed elements.
+  (document.querySelector("dialog[open]") || document.body).append($("toast"));
   $("toast").textContent = message;
   $("toast").hidden = false;
   timer = setTimeout(() => $("toast").hidden=true, error ? 6500 : 2600);
@@ -159,6 +161,8 @@ function renderProjects() {
   $("onboarding").hidden=!firstRun;
   if (firstRun) {
     document.title="Release Board · 发布看板";
+    $("welcome").textContent=cloud?"欢迎使用 Release Board":"欢迎使用发布看板";
+    if (!cloud) $("firstDeviceName").value=model.sync.deviceName;
     $("content").replaceChildren();
     selected=null;
     renderDrawer(true);
@@ -942,6 +946,9 @@ function fillSync({sync,projects}) {
   $("deviceName").value=sync.deviceName;
   $("serverUrl").value=sync.serverUrl;
   $("syncToken").value="";
+  $("copyPairing").hidden=!(sync.serverUrl && sync.hasToken);
+  $("syncCode").value="";
+  $("pairingPanel").open=false;
   $("syncToken").placeholder=sync.hasToken?"已保存（留空保持不变）":"输入访问令牌";
   $("syncProjects").innerHTML=projects.map(project=>`<label class="timer projectToggle">
     <strong>${e(project.name)}</strong><small></small>
@@ -988,13 +995,80 @@ async function remoteProjects() {
     </div>`).join("")||"云端暂无项目。";
 }
 
+async function connectWithCode(input,device) {
+  const code=input.value.trim();
+  if (!code) throw new Error("请粘贴换机连接码。");
+  const result=await api("sync/quick-connect",{code,deviceName:device.value.trim()});
+  input.value="";
+  const current=model.projectId;
+  await switchProject(current,await api("projects"));
+  if (current===model.projectId) {
+    if (current) accept(await projectApi("state"));
+    else {
+      model=await api("state");
+      renderProjects();
+    }
+  }
+  syncDialog.close();
+  toast(`已连上云端，导入 ${result.importedCount} 个项目`);
+}
+
+$("connectForm").onsubmit=async event=>{
+  event.preventDefault();
+  if (cloud || $("quickConnect").disabled) return;
+  const controls=$("welcomeLocal").querySelectorAll("input,button");
+  const error=$("connectError");
+  error.hidden=true;
+  saving++;
+  controls.forEach(control=>control.disabled=true);
+  $("quickConnect").textContent="正在连接并导入…";
+  try {
+    await connectWithCode($("pairingCode"),$("firstDeviceName"));
+  } catch (err) {
+    error.textContent=err instanceof TypeError?"无法连接，请检查网络后重试。":err.message;
+    error.hidden=false;
+  } finally {
+    saving--;
+    controls.forEach(control=>control.disabled=false);
+    $("quickConnect").textContent="一键连上并导入";
+  }
+};
+
+function copySetting(path,field,message) {
+  if (cloud) return;
+  syncAction("",async()=>{
+    const result=await api(path,field==="code"?{}:undefined);
+    try {
+      await navigator.clipboard.writeText(result[field]);
+    } catch {
+      throw new Error("无法复制，请允许看板访问剪贴板后重试。");
+    }
+    toast(message);
+  });
+}
+
+$("copyPairing").onclick=()=>copySetting("sync/pairing-code","code","已复制连接码，去新电脑粘贴即可");
+$("copyMcp").onclick=()=>copySetting("mcp-info","prompt","已复制 AI 接入指令，粘贴到 T3 Code / Codex / Claude 即可自动配置");
+$("pairSync").onclick=()=>{
+  if (!cloud) syncAction("正在连接并导入…",()=>connectWithCode($("syncCode"),$("deviceName")));
+};
+$("syncCode").onkeydown=event=>{
+  if (event.key==="Enter" && !event.isComposing) {
+    event.preventDefault();
+    $("pairSync").click();
+  }
+};
 $("firstSync").onclick=$("syncSettings").onclick=openSync;
 $("closeSync").onclick=()=>syncDialog.close();
 syncDialog.oncancel=event=>{ if (syncBusy) event.preventDefault() };
-syncDialog.onclose=()=>{$("syncToken").value=""};
-syncForm.oninput=()=>{
-  syncDirty=true;
+syncDialog.onclose=()=>{
+  $("syncToken").value=$("syncCode").value="";
+  if (syncDialog.contains($("toast"))) document.body.append($("toast"));
+};
+syncForm.oninput=event=>{
   syncMessage();
+  if (event.target===$("syncCode")) return;
+  syncDirty=true;
   privacyLabels();
   if ($("importPanel").open) $("remoteProjects").textContent="请先保存设置。";
 };

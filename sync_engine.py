@@ -1,4 +1,5 @@
 """Opt-in board replication. Only the allowlisted wire model crosses the network."""
+import base64
 import json
 import re
 import socket
@@ -24,6 +25,39 @@ BRANCH_FIELDS = ("key", "name", "sha", "date", "aheadCount", "isLocal", "isRemot
 RELEASE_FIELDS = ("key", "title", "sha", "count", "date", "owner")
 ENV_FIELDS = ("sourceSha", "slot", "powerState", "branch", "state", "cached", "observedAt")
 PRIVATE_FIELDS = {"repoPath", "obsidianMemoPath", "obsidianRequirementsPath", "azure", "token", "password", "secret"}
+PAIRING_PREFIX = "rb-sync://"
+PAIRING_ERROR = "连接码格式无效，请重新从已配置的电脑复制。"
+
+
+def _pairing_settings(server_url, token):
+    sync = normalize_sync(dict(serverUrl=server_url, token=token))
+    url, token = sync["serverUrl"], sync["token"]
+    if not url or "?" in url or "#" in url or len(token) < 16:
+        raise ValueError(PAIRING_ERROR)
+    return dict(serverUrl=url, token=token)
+
+
+def encode_pairing_code(server_url, token):
+    options = _pairing_settings(server_url, token)
+    payload = dict(v=1, u=options["serverUrl"], t=options["token"])
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return PAIRING_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_pairing_code(code):
+    try:
+        if not isinstance(code, str) or not code.startswith(PAIRING_PREFIX):
+            raise ValueError
+        text = code[len(PAIRING_PREFIX):]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", text):
+            raise ValueError
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        payload = json.loads(raw.decode("utf-8"))
+        if (not isinstance(payload, dict) or type(payload.get("v")) is not int or payload["v"] != 1):
+            raise ValueError
+        return _pairing_settings(payload.get("u"), payload.get("t"))
+    except (ValueError, RecursionError):
+        raise ValueError(PAIRING_ERROR) from None
 
 
 def select(row, fields):
@@ -491,11 +525,53 @@ def sync_all(root, settings):
     return dict(ok=all(r["ok"] for r in results), results=results)
 
 
-def import_remote_project(root, project_id):
+def quick_connect(root, code, *, device_name="", import_all=True):
+    """Use the authenticated project listing as the connection test, before any write."""
+    try:
+        pairing = decode_pairing_code(code)
+    except ValueError:
+        return dict(ok=False, error=PAIRING_ERROR)
+    if type(import_all) is not bool or not isinstance(device_name, str):
+        return dict(ok=False, error="设备名称或导入选项无效。")
+    root = Path(root)
+    try:
+        settings = load_config(root)
+        options = updated_options(settings, dict(pairing, enabled=True,
+                                                 deviceName=device_name.strip() or socket.gethostname()))
+        reply = SyncClient(options).list_remote_projects()
+        if not reply["ok"]:
+            return reply
+        ids = [validate_project_id(item["id"]) for item in reply["projects"]]
+        with exclusive(root / ".config.lock"):
+            current = load_config(root)
+            if current.get("sync") != settings.get("sync"):
+                return dict(ok=False, error="同步配置已更改，请重试。")
+            current["sync"] = options
+            saved = save_config(root, current)
+        imported = 0
+        if import_all:
+            existing = {p["id"] for p in saved["projects"]}
+            for key in ids:
+                if key in existing or (root / "data" / key / "state.json").exists():
+                    continue
+                result = import_remote_project(root, key, expected_sync=saved["sync"])
+                if not result["ok"]:
+                    return dict(ok=False, error="已连接，但有项目未能导入。请重试。")
+                existing.add(key)
+                imported += 1
+        return dict(ok=True, projectCount=len(ids), importedCount=imported,
+                    deviceName=options["deviceName"], serverUrl=options["serverUrl"])
+    except (Busy, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return dict(ok=False, error="连接或导入未完成，请检查同步配置、远端项目和本机写入权限。")
+
+
+def import_remote_project(root, project_id, *, expected_sync=None):
     root = Path(root)
     validate_project_id(project_id)
     with exclusive(root / ".config.lock"):
         settings = _enabled_settings(root)
+        if expected_sync is not None and settings["sync"] != expected_sync:
+            raise ValueError("同步配置已更改。")
         if any(p["id"] == project_id for p in settings["projects"]):
             raise ValueError("本机已有该项目。")
     response = SyncClient(settings["sync"]).get_project(project_id)

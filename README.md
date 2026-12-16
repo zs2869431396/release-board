@@ -6,11 +6,19 @@
 
 ## 快速开始
 
-### Windows 一键安装
+### Windows 图形安装（推荐）
+
+1. 双击 **`Release-Board-Setup.exe`**，按中文向导安装。默认目录为 `%LOCALAPPDATA%\Release-Board`，只为当前用户安装，内置官方 Python 3.12.10 运行环境（Windows x64），无需管理员权限或系统 Python。
+2. 保持勾选 **立即打开 Release Board** 并点 **完成**。以后可从桌面或开始菜单打开。
+3. 已有同步记录时，从原电脑的 **云同步设置** 复制换机连接码，在新电脑粘贴，点 **一键连上并导入**。也可以直接点 **添加第一个本地项目**。只有扫描本地仓库时才需要 Git。
+
+升级时先保存工作并备份数据，退出相关 AI 客户端，再将新版安装到原目录。向导会关闭该目录的看板服务。可从 Windows「设置 → 应用」或开始菜单卸载。升级和卸载均保留安装目录中的 `config.json`、`data\` 和 `edge-profile\`，其中可能包含访问令牌和登录信息，请妥善保管。
+
+### Windows ZIP 安装（可选）
 
 完整解压 `Release-Board-Windows.zip`，双击 `install.cmd`。按回车可安装到 `%USERPROFILE%\Release-Board`。安装程序会检查 Python 3.12 或更高版本，缺少时可选择通过 winget 安装。扫描本地仓库还需 Git。安装后可从桌面或开始菜单打开看板，安装窗口会列出本机的 MCP 命令。
 
-升级前请关闭看板服务并备份数据，再将新版安装到原位置。已有项目、`data/` 和 `edge-profile/` 会保留。未填写的同步设置保持原值。安装和启动时会优先查找安装目录的 `runtime\python`，发布包不含解释器。
+升级前请关闭看板服务并备份数据，再将新版安装到原位置。已有项目、`data/` 和 `edge-profile/` 会保留。未填写的同步设置保持原值。安装和启动时会优先查找安装目录的 `runtime\python`，ZIP 包不含解释器。
 
 传入参数时安装程序不再提问。`-InstallDir` 指定目录，`-DeviceName` 设置设备名，`-SyncUrl` 和 `-SyncToken` 配置并启用云同步，`-AutoImport` 仅导入本机缺少的项目。`-NoShortcut` 跳过快捷方式，`-NoLaunch` 跳过启动，`-Force` 允许在其他目录替换同名程序文件。命令行参数可能被系统记录，建议通过交互提示或看板填写令牌。
 
@@ -30,7 +38,7 @@ Windows 上，启动脚本会查找 Python，启动或复用本机服务，并�
 
 ### 添加第一个项目
 
-1. 点 **添加项目**，粘贴一个可信的本地 Git 工作区路径，点 **自动探测**。可以使用包含空格的路径和仓库子目录。
+1. 点 **添加第一个本地项目** 或项目列表旁的 **＋**，粘贴一个可信的本地 Git 工作区路径，点 **自动探测**。可以使用包含空格的路径和仓库子目录。
 2. 确认项目名称、测试分支、主分支和 Git 提交署名。使用单一主干时，两个分支可以相同。想跟踪测试与正式版本的差异时，选两个不同的分支。
 3. 保存后，首个项目自动成为默认项目。点 **记一条需求**，写下验收条件，在详情中关联分支或会话。
 
@@ -58,6 +66,8 @@ python board_cli.py --project demo-app req-list
 Git 关系、移植说明和提交标题用于推断分支进度。改写历史、浅克隆或重复的提交标题可能影响判断。纯 Git 模式的主分支只是发布基准，实际部署结果请另行核实。已手动修改的字段会锁定，CLI 和 MCP 默认尊重这些锁。只有明确同意覆盖时才使用 `--force` 或 `force: true`。
 
 ## 接入 AI 工具
+
+在本机看板打开 **云同步设置 → 复制 AI 接入指令**，粘贴到 T3 Code、Codex 或 Claude Code，让客户端配置并验证 `release-board`。指令会带上本机解释器和脚本的绝对路径，不含同步令牌。无需开启云同步。下面的手动示例适用于自行配置的客户端。
 
 客户端直接启动 `mcp_server.py`，无需先运行网页服务。请将下面的脚本路径替换为本机的**绝对路径**。若客户端找不到 `python`，请将其替换为 Python 解释器的完整路径。在 Windows 上使用控制台解释器，以便通过标准输入输出通信。
 
@@ -147,8 +157,10 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 ### 连接多台电脑与手机
 
 1. 在第一台电脑点 **云同步**，打开 **启用云端跨电脑同步**，填写设备名、服务器的 HTTPS 地址和访问令牌。点 **测试连接**，按项目选择允许上传的内容，然后点 **保存设置** 和 **立即同步**。新添加的本地项目默认关闭同步。
-2. 在另一台电脑使用不同的设备名和同一套连接信息。可在安装时导入，或在看板 **云同步设置** 中展开 **从云端导入项目**。没有本地仓库也能管理需求、查看会话和各设备分支快照、导出周报。已有仓库的电脑应使用相同项目 ID 并单独开启同步。
+2. 在原电脑的 **云同步设置** 点 **复制换机连接码**。在新电脑的欢迎页粘贴，确认预填的电脑名，点 **一键连上并导入**。已有项目时可在 **云同步设置** 展开 **或粘贴连接码一键填入**。连接成功后只导入本机缺少的项目，保留原有项目和同步开关。只想导入个别项目时可手动配置并展开 **从云端导入项目**。本地代码仓库需要另行克隆。
 3. 手机浏览器打开同一 HTTPS 地址，输入令牌登录。可切换项目、编辑需求、查看只读快照或复制周报。点右上角菜单可切换视图或退出登录。
+
+**保护换机连接码。** `rb-sync://` 连接码包含服务器地址和完整访问令牌，采用可逆编码，持有者可以读写全部云端项目。只在自己信任的设备间传递，请勿粘贴到 AI 对话中或放进截图。若发生泄露，请更换服务端令牌并重新连接各台电脑。
 
 ### 手动配置与命令行
 
@@ -164,6 +176,8 @@ python board_cli.py sessions-sync --project demo-app --file sessions.json --devi
 ```
 
 桌面服务提供同源 JSON 接口。`GET /api/sync/config` 返回脱敏设置和各项目状态。`POST /api/sync/config` 可同时提交 `{"sync":{"enabled":true},"projects":{"demo-app":true}}`，省略或留空令牌会保留原值。`POST /api/sync/test` 可用空对象验证已保存的连接。`POST /api/sync/now` 接受 `{"project":"demo-app"}` 或 `{"all":true}`。在新设备上使用 `GET /api/sync/remote-projects` 发现项目，再向 `POST /api/sync/import` 提交 `{"projectId":"demo-app"}`。导入项目的 `repoPath` 为空，可以查看和编辑需求、查看会话与设备快照，刷新时跳过本地 Git。
+
+换机和 AI 接入仅在本机服务上提供。向 `POST /api/sync/pairing-code` 提交 `{}` 可取得已保存地址和令牌对应的连接码。`POST /api/sync/quick-connect` 接受 `code`、可选的 `deviceName` 和 `importAll`（默认开启），先验证连接，再保存设置并按需导入。`GET /api/mcp-info` 返回本机 MCP 启动路径、命令和接入指令。
 
 ### 数据范围与合并规则
 
@@ -201,6 +215,18 @@ python -m tests.edge_sync --screenshots dist/verify-screenshots
 
 浏览器测试会创建独立的临时用户目录，检查首次添加项目、会话交接、跨项目编辑、同步设置、云端登录和移动端布局。省略 `--screenshots` 即可跳过截图保存。
 
-在 Windows 源码目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_package.ps1` 生成 `dist/Release-Board-Windows.zip`，可用 `-OutputPath` 指定其他 ZIP 路径。脚本只打包列出的程序文件和安装说明，并复查压缩包清单。
+### 构建 Windows 安装包
+
+在 Windows 源码目录运行以下命令生成 `dist/Release-Board-Setup.exe`。脚本会查找 NSIS 3，从 [Python 官方发行页](https://www.python.org/downloads/release/python-31210/) 对应的下载地址获取嵌入包，校验 SHA256 后缓存到 `dist/.cache/`。可传入 `-MakensisPath` 指定编译器，或用 `-PythonEmbedZip` 提供同版本的官方离线包，离线包也会校验。编译前会比对程序和运行环境的文件清单。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_setup_exe.ps1
+```
+
+静默测试可用 `Release-Board-Setup.exe /S /NOSHORTCUT /D=<空目录的绝对路径>`，目录参数必须放在最后。该命令跳过桌面和开始菜单快捷方式，不启动看板。运行安装目录中的 `Uninstall.exe /S` 静默卸载。
+
+构建完成后，运行 `python -m tests.setup_smoke --test-launcher` 可在临时目录验证安装、连接码导入、MCP、升级、双击入口和卸载。测试把应用子进程的 PATH 限制为 Windows 系统目录，并检查原有快捷方式与注册信息。未安装 Edge 时省略 `--test-launcher`。
+
+如需 ZIP 包，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_package.ps1` 生成 `dist/Release-Board-Windows.zip`，可用 `-OutputPath` 指定其他 ZIP 路径。脚本只打包列出的程序文件和安装说明，并复查压缩包清单。
 
 [MIT License](LICENSE) · Copyright 2026 Release Board contributors

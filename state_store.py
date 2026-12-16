@@ -762,7 +762,7 @@ def find_requirement(state, req_id):
 def safe(value):
     """Plain one-line text for chat and Markdown. Do not export credentials or embeds."""
     text = " ".join(str(value or "").split())
-    if re.search(r"(?i)(?:bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
+    if re.search(r"(?i)(?:rb-sync://\S+|bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
                  r"|(?:sk|gh[pousr]|github[_]pat)[_-][\w-]{12,}|(?:AK|AS)IA[A-Z0-9]{12,}"
                  r"|://[^\s/]+:[^\s/]+@|BEGIN .*PRIVATE\s+KEY)", text):
         return "（已隐藏敏感内容）"

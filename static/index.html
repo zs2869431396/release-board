@@ -54,13 +54,25 @@
   <main>
     <section id="onboarding" aria-labelledby="welcome" hidden>
       <div class="welcomePanel">
-        <img src="/favicon.ico" width="58" height="58" alt="">
-        <h1 id="welcome">欢迎使用 Release Board</h1>
-        <div id="welcomeLocal">
-          <p>添加你的第一个本地 Git 仓库</p>
-          <button class="solid" id="firstProject" data-icon="plus">添加项目</button>
-          <small>自动识别分支和提交人，配置与记录保存在本机。</small>
-          <button id="firstSync" data-icon="cloud">从云端导入项目</button>
+        <img src="/favicon.ico" width="52" height="52" alt="">
+        <h1 id="welcome">欢迎使用发布看板</h1>
+        <div id="welcomeLocal" hidden>
+          <form id="connectForm" class="welcomeCard" autocomplete="off">
+            <h2 data-icon="cloud">已有其他电脑？1 步同步全部记录</h2>
+            <p>在原电脑的「云同步设置」里点「复制换机连接码」。</p>
+            <input id="pairingCode" type="password" autocomplete="off" required aria-label="换机连接码"
+              placeholder="粘贴换机连接码（rb-sync://...）">
+            <label><span class="label">这台电脑名称</span>
+              <input id="firstDeviceName" placeholder="默认使用本机名称">
+            </label>
+            <p id="connectError" class="error" role="alert" hidden></p>
+            <button class="solid" id="quickConnect">一键连上并导入</button>
+          </form>
+          <div class="welcomeCard localCard">
+            <h2 data-icon="screen">只在这台电脑单独用</h2>
+            <button class="outlined" id="firstProject" data-icon="plus">添加第一个本地项目</button>
+          </div>
+          <button id="firstSync">手动设置云同步</button>
         </div>
         <div id="welcomeCloud" hidden>
           <p>云端暂无项目</p>
@@ -127,6 +139,15 @@
       <label><span class="label">本机设备名称</span>
         <input id="deviceName" placeholder="公司电脑 / 家里电脑">
       </label>
+      <details id="pairingPanel">
+        <summary data-icon="right">或粘贴连接码一键填入</summary>
+        <div class="pathRow">
+          <input id="syncCode" type="password" autocomplete="off" aria-label="换机连接码"
+            placeholder="粘贴换机连接码（rb-sync://...）">
+          <button type="button" id="pairSync" class="solid">一键连上并导入</button>
+        </div>
+        <small>将使用新连接同步已开启的项目，保留本机已有记录。</small>
+      </details>
       <div class="pair">
         <label><span class="label">同步服务器地址</span>
           <input type="url" id="serverUrl" placeholder="https://board.example.com" spellcheck="false">
@@ -143,6 +164,11 @@
         <summary data-icon="right">从云端导入项目</summary>
         <div id="remoteProjects"></div>
       </details>
+      <div class="syncCopies">
+        <button type="button" id="copyPairing" class="outlined" data-icon="copy" hidden
+          title="连接码包含访问令牌，请只在自己的设备间传递">复制换机连接码</button>
+        <button type="button" id="copyMcp" class="outlined" data-icon="copy">复制 AI 接入指令</button>
+      </div>
       <p id="syncMessage" role="status" hidden></p>
       <div class="dialogActions">
         <button type="button" id="testSync">测试连接</button>

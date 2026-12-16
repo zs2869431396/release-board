@@ -105,7 +105,8 @@ window.smoke = (() => {
     layout,
     async welcome() {
       await until(() => shown("#onboarding") && !one("main").inert);
-      check(has("#welcome","欢迎使用 Release Board") && has("#onboarding","添加你的第一个本地 Git 仓库"),
+      check(has("#welcome","欢迎使用发布看板") && has("#quickConnect","一键连上并导入") &&
+        value("#firstDeviceName") && shown("#firstProject") && one("#pairingCode").type==="password",
         "Missing welcome panel");
       check(!shown(".sidebar") && !shown("#tools"), "Board tools visible without a project");
       await layout("welcome");
