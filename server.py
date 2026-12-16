@@ -7,9 +7,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scanner import ScanError, detect_project
-from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, empty_state, load_config,
-                         project_list, public_sync, remove_project, render, render_requirements,
-                         render_weekly_report, safe, view)
+from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, default_data_root,
+                         empty_state, load_config, project_list, public_sync, remove_project, render,
+                         render_requirements, render_weekly_report, safe, view)
 from sync_engine import (BackgroundSync, encode_pairing_code, import_remote_project, list_remote_projects,
                          quick_connect, save_sync_config, sync_all, sync_config, sync_project, test_connection,
                          updated_options)
@@ -23,10 +23,13 @@ STATIC = {
 
 
 def mcp_info(root):
-    bundled = root / "runtime" / "python" / "python.exe"
-    python = str(bundled) if bundled.is_file() else sys.executable
-    script = str(root / "mcp_server.py")
+    # Only the application and its resources directory can supply executables.
+    candidates = (base / "runtime" / "python" / "python.exe" for base in (ROOT, ROOT.parent))
+    python = next((str(path) for path in candidates if path.is_file()), sys.executable)
+    script = str(ROOT / "mcp_server.py")
     command = f'"{python}" "{script}"'
+    if root != ROOT:
+        command += f' --data-dir "{root}"'
     prompt = (f"请在当前 AI 客户端为我注册名为 release-board 的用户级 MCP 服务，"
               f"使用 stdio 方式，启动命令为 {command}，然后验证工具列表。")
     return dict(ok=True, pythonPath=python, scriptPath=script, command=command, prompt=prompt)
@@ -211,10 +214,19 @@ class Handler(BaseHandler):
     do_POST = do_GET
 
 
+def runtime_port(configured):
+    value = os.environ.get("RELEASE_BOARD_PORT", "").strip()
+    if not value:
+        return configured
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535:
+        raise ValueError("RELEASE_BOARD_PORT must be an integer between 1 and 65535.")
+    return int(value)
+
+
 def create_server(board=None, port=None, *, root=None):
-    root = board.root if board else Path(root or ROOT).resolve()
+    root = board.root if board else Path(root or default_data_root()).resolve()
     settings = board.settings if board else load_config(root)
-    port = settings["port"] if port is None else port
+    port = runtime_port(settings["port"]) if port is None else port
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.root = root
     server.cloud = BackgroundSync()
@@ -250,6 +262,8 @@ if __name__ == "__main__":
     with create_server() as server:
         if os.name == "nt":
             watch_installer_stop(server)
+        if sys.stdout is not None:
+            print(json.dumps(dict(ready=True, host=server.server_address[0], port=server.server_port)), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

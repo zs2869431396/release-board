@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,9 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import scanner
-from server import create_server
-from state_store import (Board, Busy, Locked, ROOT, add_project, exclusive, load_config,
-                         render_weekly_report, view, write_json)
+from server import create_server, runtime_port
+from state_store import (Board, Busy, Locked, ROOT, add_project, default_data_root, exclusive, load_config,
+                         render_weekly_report, save_config, view, write_json)
 from tests.test_release_board import facts
 
 
@@ -299,6 +300,67 @@ class GitTests(ProjectsFixture):
 
 
 class InterfaceTests(ProjectsFixture):
+    def test_dynamic_data_root_and_first_write(self):
+        profile = self.root / "new" / "Profile"
+        with patch.dict(os.environ, RELEASE_BOARD_DATA_DIR=""):
+            self.assertEqual(default_data_root(), ROOT)
+            os.environ["RELEASE_BOARD_DATA_DIR"] = str(profile)
+            self.assertEqual(default_data_root(), profile)
+            self.assertEqual(load_config()["projects"], [])
+            self.assertFalse(profile.exists())
+            save_config(profile, dict(projects=[]))
+            add_project(profile, dict(id="local", repoPath=""))
+            self.assertEqual(Board().path, profile / "data" / "local" / "state.json")
+            self.assertEqual(Board(self.root).id, "alpha")
+            os.environ["RELEASE_BOARD_DATA_DIR"] = str(self.root)
+            self.assertEqual(Board().id, "alpha")
+
+    def test_port_override_is_loopback_only_and_not_persisted(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with patch.dict(os.environ, RELEASE_BOARD_PORT=str(port)):
+            with create_server(root=self.root) as service:
+                self.assertEqual(service.server_address, ("127.0.0.1", port))
+            self.assertEqual(load_config(self.root)["port"], self.settings["port"])
+            for value in ("0", "-1", "65536", "1.5", "bad"):
+                os.environ["RELEASE_BOARD_PORT"] = value
+                with self.assertRaisesRegex(ValueError, "RELEASE_BOARD_PORT"):
+                    runtime_port(1234)
+            with create_server(root=self.root, port=0) as service:
+                self.assertGreater(service.server_port, 0)
+            for value in ("", "1", "65535"):
+                os.environ["RELEASE_BOARD_PORT"] = value
+                self.assertEqual(runtime_port(1234), int(value or 1234))
+
+    def test_cli_and_mcp_data_dir_override_and_environment(self):
+        self.copy_app()
+        profile = self.root / "user data" / "Release Board"
+        repo = make_repo(self.root / "Demo Project")
+
+        def invoke(script, *args, directory=self.root, frame=None):
+            env = dict(os.environ, RELEASE_BOARD_DATA_DIR=str(directory))
+            result = subprocess.run([sys.executable, self.root / script, *args], env=env,
+                                    input=json.dumps(frame).encode() + b"\n" if frame else b"",
+                                    check=True, capture_output=True, timeout=20)
+            return json.loads(result.stdout)
+
+        added = invoke("board_cli.py", "--data-dir", profile, "project-add", repo, "--json")
+        self.assertEqual(added["id"], "demo-project")
+        catalog = invoke("board_cli.py", "projects", "--json", directory=profile)
+        self.assertEqual(catalog["defaultProjectId"], "demo-project")
+        frame = dict(jsonrpc="2.0", id=1, method="tools/call",
+                     params=dict(name="board_req_upsert", arguments=dict(title="Test")))
+        row = invoke("mcp_server.py", "--data-dir", profile, frame=frame)["result"]["structuredContent"]
+        self.assertEqual(row["projectId"], "demo-project")
+        frame["params"] = dict(name="board_context", arguments={})
+        context = invoke("mcp_server.py", directory=profile, frame=frame)["result"]["structuredContent"]
+        self.assertEqual(context["requirements"][0]["title"], "Test")
+        listed = invoke("board_cli.py", "req-list", "--data-dir", profile, "--json")
+        self.assertEqual(listed[0]["id"], row["id"])
+        self.assertEqual(load_config(self.root)["defaultProjectId"], "alpha")
+        self.assertEqual(self.alpha.read()["requirements"], [])
+
     def test_first_add_rejects_invalid_config_and_orphaned_history(self):
         path = self.root / "config.json"
         repo = make_repo(self.root / "New Repo")

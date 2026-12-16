@@ -105,15 +105,16 @@ window.smoke = (() => {
     layout,
     async welcome() {
       await until(() => shown("#onboarding") && !one("main").inert);
-      check(has("#welcome","欢迎使用发布看板") && has("#quickConnect","一键连上并导入") &&
+      check(has("#welcome","发布看板") && has("#quickConnect","一键连上并导入云端项目") &&
         value("#firstDeviceName") && shown("#firstProject") && one("#pairingCode").type==="password",
         "Missing welcome panel");
-      check(!shown(".sidebar") && !shown("#tools"), "Board tools visible without a project");
+      check(!shown(".sidebar") && !shown("#tools") && !shown(".app-titlebar"), "Unexpected browser chrome");
+      check(document.documentElement.dataset.theme === "light","Default theme should be light");
       await layout("welcome");
     },
     async first(repo) {
       click("#firstProject");
-      check(!shown("#deleteProject"), "No project to remove");
+      check(!shown("#deleteProject") && !shown("#browseProject"), "Unexpected browser project action");
       await addDemo(repo);
     },
     async overview() {
@@ -155,8 +156,8 @@ window.smoke = (() => {
       check(value("[data-field=sessionId]") === "review-03" && value("[data-field=branch]") === "feat/search",
         "Handoff changed assigned branch");
       click("#theme");
-      check(document.documentElement.dataset.theme === "light","Theme did not switch");
-      await layout("light drawer");
+      check(document.documentElement.dataset.theme === "dark","Theme did not switch");
+      await layout("dark drawer");
       click("#close");
       fill("#search","整理标签规则");
       check(count(".reqLine") === 1, "Historical session search failed");

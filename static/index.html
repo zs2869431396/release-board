@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,6 +9,23 @@
   <script src="/board.js" defer></script>
 </head>
 <body class="starting">
+  <div class="app-titlebar" id="titlebar" hidden>
+    <div class="app-name"><img src="/favicon.ico" width="16" height="16" alt="">Release Board · 发布看板</div>
+    <button id="titleSync" aria-haspopup="dialog" title="云同步设置">
+      <i class="dot"></i><span id="titleSyncLabel">仅本地</span>
+    </button>
+    <div class="window-controls">
+      <button id="minimizeWindow" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1 6.5h10"/></svg>
+      </button>
+      <button id="maximizeWindow" title="最大化" aria-label="最大化">
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 1.5h9v9h-9z"/></svg>
+      </button>
+      <button id="closeWindow" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="m1 1 10 10M11 1 1 11"/></svg>
+      </button>
+    </div>
+  </div>
   <div id="login" hidden>
     <form id="loginForm" class="welcomePanel">
       <img src="/favicon.ico" width="48" height="48" alt="">
@@ -20,84 +37,106 @@
       <button class="solid" id="loginButton">登录</button>
     </form>
   </div>
-  <aside class="sidebar">
-    <div class="brand"><span data-icon="branch"></span>发布看板
-      <small class="cloudBadge" hidden data-icon="cloud">云端同步视图</small>
-      <button id="menu" data-icon="menu" aria-label="看板导航" aria-expanded="false" aria-controls="navigation"></button>
-    </div>
-    <div class="projectBar">
-      <select id="projectSelect" aria-label="切换项目" disabled></select>
-      <button id="addProject" aria-label="添加项目" title="添加或移除项目" data-icon="plus" disabled></button>
-    </div>
-    <div class="environments" id="environments" aria-label="环境状态"></div>
-    <nav id="navigation" aria-label="看板导航">
-      <button data-view="overview" data-icon="grid" aria-current="page">一屏总览</button>
-      <button data-view="requirements" data-icon="tasks">需求清单<span></span></button>
-      <button data-view="mine" data-icon="inbox"><b id="branchLabel">待进测试</b><span></span></button>
-      <button data-view="prod" data-icon="send">待发正式<span></span></button>
-      <button data-view="preview" data-icon="screen" hidden>预览测试机<span></span></button>
-      <button data-view="team" data-icon="users">同事开发中<span></span></button>
-    </nav>
-    <div class="foot">
-      <details id="warnings" hidden>
-        <summary><span data-icon="alert"></span><span id="warningCount"></span><span data-icon="right"></span></summary>
-        <p id="issues"></p>
-      </details>
-      <button id="syncSettings" data-icon="cloud">云同步<span id="syncStatus"></span></button>
-      <button id="refresh" class="outlined" data-icon="refresh">刷新本地仓库</button>
-      <div id="stamp">正在读取…</div>
-      <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
-      <button id="theme"></button>
-      <button id="logout" data-icon="logout" hidden>退出登录</button>
-    </div>
-  </aside>
-  <main>
-    <section id="onboarding" aria-labelledby="welcome" hidden>
-      <div class="welcomePanel">
-        <img src="/favicon.ico" width="52" height="52" alt="">
-        <h1 id="welcome">欢迎使用发布看板</h1>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><img src="/favicon.ico" width="24" height="24" alt="">发布看板
+        <small class="cloudBadge" hidden data-icon="cloud">云端同步视图</small>
+        <button id="menu" data-icon="menu" aria-label="看板导航" aria-expanded="false" aria-controls="navigation"></button>
+      </div>
+      <div class="projectBar" data-icon="layers">
+        <select id="projectSelect" aria-label="切换项目" disabled></select>
+        <button id="addProject" aria-label="添加项目" title="添加或移除项目" data-icon="plus" disabled></button>
+      </div>
+      <div class="environments" id="environments" aria-label="环境状态"></div>
+      <nav id="navigation" aria-label="看板导航">
+        <button data-view="overview" data-icon="grid" aria-current="page">一屏总览</button>
+        <button data-view="requirements" data-icon="tasks">需求清单<span></span></button>
+        <button data-view="mine" data-icon="inbox"><b id="branchLabel">待进测试</b><span></span></button>
+        <button data-view="prod" data-icon="send">待发正式<span></span></button>
+        <button data-view="preview" data-icon="screen" hidden>预览测试机<span></span></button>
+        <button data-view="team" data-icon="users">同事开发中<span></span></button>
+      </nav>
+      <div class="foot">
+        <details id="warnings" hidden>
+          <summary><span data-icon="alert"></span><span id="warningCount"></span><span data-icon="right"></span></summary>
+          <p id="issues"></p>
+        </details>
+        <button id="syncSettings" data-icon="cloud">云同步<span id="syncStatus"></span></button>
+        <button id="refresh" class="outlined" data-icon="refresh">刷新本地仓库</button>
+        <div id="stamp">正在读取…</div>
+        <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
+        <button id="theme"></button>
+        <button id="logout" data-icon="logout" hidden>退出登录</button>
+      </div>
+    </aside>
+    <main class="main">
+      <section id="onboarding" hidden>
         <div id="welcomeLocal" hidden>
-          <form id="connectForm" class="welcomeCard" autocomplete="off">
-            <h2 data-icon="cloud">已有其他电脑？1 步同步全部记录</h2>
-            <p>在原电脑的「云同步设置」里点「复制换机连接码」。</p>
-            <input id="pairingCode" type="password" autocomplete="off" required aria-label="换机连接码"
-              placeholder="粘贴换机连接码（rb-sync://...）">
-            <label><span class="label">这台电脑名称</span>
-              <input id="firstDeviceName" placeholder="默认使用本机名称">
-            </label>
-            <p id="connectError" class="error" role="alert" hidden></p>
-            <button class="solid" id="quickConnect">一键连上并导入</button>
-          </form>
-          <div class="welcomeCard localCard">
-            <h2 data-icon="screen">只在这台电脑单独用</h2>
-            <button class="outlined" id="firstProject" data-icon="plus">添加第一个本地项目</button>
+          <div class="welcomeIntro">
+            <div>
+              <img id="welcomeLogo" src="/favicon.ico" width="48" height="48" alt="Release Board">
+              <h1 id="welcome">发布看板</h1>
+              <p>多电脑需求 · 分支 · AI 会话闭环</p>
+              <ul>
+                <li data-icon="tick">独立桌面程序，原生选择本地文件夹</li>
+                <li data-icon="tick">多台电脑自动汇总，关机也能看全</li>
+                <li data-icon="tick">按项目单独开关云同步，敏感项目留本地</li>
+              </ul>
+              <div class="localCard">
+                <h2>只在这台电脑单独用？</h2>
+                <button class="outlined" id="firstProject" data-icon="folder">选择本地项目文件夹…</button>
+              </div>
+            </div>
           </div>
-          <button id="firstSync">手动设置云同步</button>
+          <div class="welcomeConnect">
+            <button id="welcomeTheme" aria-label="切换主题"></button>
+            <form id="connectForm" autocomplete="off">
+              <div class="connectHeading">
+                <h2 data-icon="cloud">连接其他电脑的云同步</h2>
+                <p>在原电脑的「云同步设置」中复制换机连接码。</p>
+              </div>
+              <label><span class="label">换机连接码</span>
+                <span class="welcomeInput" data-icon="key">
+                  <input id="pairingCode" type="password" autocomplete="off" required placeholder="rb-sync://...">
+                </span>
+              </label>
+              <label><span class="label">这台电脑名称</span>
+                <span class="welcomeInput" data-icon="screen">
+                  <input id="firstDeviceName" placeholder="默认使用本机名称">
+                </span>
+              </label>
+              <p id="connectError" class="error" role="alert" hidden></p>
+              <button class="solid" id="quickConnect" data-icon="next"><span>一键连上并导入云端项目</span></button>
+              <button type="button" id="firstSync" data-icon="right">手动填写服务器地址与令牌</button>
+            </form>
+          </div>
         </div>
-        <div id="welcomeCloud" hidden>
+        <div id="welcomeCloud" class="welcomePanel" hidden>
+          <img src="/favicon.ico" width="52" height="52" alt="">
+          <h1>欢迎使用 Release Board</h1>
           <p>云端暂无项目</p>
           <small>在电脑上为项目开启云同步后，就能在这里查看。</small>
           <button id="emptyLogout" data-icon="logout">退出登录</button>
         </div>
-      </div>
-    </section>
-    <header>
-      <div><h1 id="heading">一屏总览</h1><small id="unbound" hidden>云端同步项目（未绑定本地仓库）</small></div>
-      <div id="tools">
-        <label id="filter" hidden><input type="checkbox" id="hide" checked>隐藏已放弃</label>
-        <label id="searchBox" data-icon="search" hidden><input type="search" id="search" placeholder="搜索功能或备注" aria-label="搜索功能或备注"></label>
-        <button class="outlined" id="weekly" data-icon="calendar" title="复制近 7 天的进度" hidden>本周进度</button>
-        <button class="outlined" id="copy" data-icon="copy"><span>复制摘要</span></button>
-        <button class="solid" id="addReq" hidden>＋ 记一条需求</button>
-      </div>
-    </header>
-    <div id="content" tabindex="-1"></div>
-  </main>
-  <div id="shade" hidden></div>
-  <aside id="drawer" aria-label="条目详情" hidden>
-    <div class="drawerTop"><strong id="context"></strong><button id="close" aria-label="关闭详情" data-icon="close"></button></div>
-    <div id="detail"></div>
-  </aside>
+      </section>
+      <header>
+        <div><h1 id="heading">一屏总览</h1><small id="unbound" hidden>云端同步项目（未绑定本地仓库）</small></div>
+        <div id="tools">
+          <label id="filter" hidden><input type="checkbox" id="hide" checked>隐藏已放弃</label>
+          <label id="searchBox" data-icon="search" hidden><input type="search" id="search" placeholder="搜索功能或备注" aria-label="搜索功能或备注"></label>
+          <button class="outlined" id="weekly" data-icon="calendar" title="复制近 7 天的进度" hidden>本周进度</button>
+          <button class="outlined" id="copy" data-icon="copy"><span>复制摘要</span></button>
+          <button class="solid" id="addReq" hidden>＋ 记一条需求</button>
+        </div>
+      </header>
+      <div id="content" tabindex="-1"></div>
+    </main>
+    <div id="shade" hidden></div>
+    <aside id="drawer" class="drawer" aria-label="条目详情" hidden>
+      <div class="drawerTop"><strong id="context"></strong><button id="close" aria-label="关闭详情" data-icon="close"></button></div>
+      <div id="detail"></div>
+    </aside>
+  </div>
   <dialog id="projectDialog" aria-labelledby="projectHeading">
     <form id="projectForm" autocomplete="off">
       <div class="dialogTop">
@@ -105,9 +144,10 @@
         <button type="button" aria-label="关闭" data-icon="close" id="closeProject"></button>
       </div>
       <div>
-        <label class="label" for="repoPath">本机项目文件夹</label>
+        <label class="label" for="repoPath">本地仓库路径</label>
         <div class="pathRow">
           <input id="repoPath" name="repoPath" placeholder="粘贴文件夹路径" required autofocus>
+          <button type="button" class="outlined" id="browseProject" data-icon="folder" hidden>浏览文件夹…</button>
           <button type="button" class="outlined" id="detectProject">自动探测</button>
         </div>
       </div>

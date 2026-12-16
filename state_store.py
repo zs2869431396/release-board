@@ -14,6 +14,15 @@ from urllib.parse import urlsplit
 import scanner
 
 ROOT = Path(__file__).resolve().parent
+
+
+def default_data_root() -> Path:
+    """Resolve the current process setting without creating files on startup."""
+    directory = os.environ.get("RELEASE_BOARD_DATA_DIR", "").strip()
+    return Path(directory).expanduser().resolve() if directory else ROOT
+
+
+DATA_ROOT = default_data_root()
 NO_PROJECTS = '尚未配置项目。请在 Release Board 中添加本地 Git 仓库，或运行 python board_cli.py project-add "仓库路径"。'
 STATUS = {"active": "主力待合", "hold": "待定观察", "archived": "已废弃/归档"}
 POWER = {"VM running": "开机", "VM deallocated": "已关机", "VM stopped": "已关机"}
@@ -40,6 +49,7 @@ class Locked(Exception):
 @contextmanager
 def exclusive(path, *, wait=True):
     """A one-byte OS lock also covers edits from a separate Python process."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
@@ -124,7 +134,9 @@ def save_config(root, settings):
     else:
         # Keep the original first-run file format until sync settings are saved.
         normalized.pop("sync")
-    write_json(Path(root) / "config.json", normalized)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    write_json(root / "config.json", normalized)
     return normalized
 
 
@@ -201,9 +213,10 @@ def normalize_config(config):
     return settings
 
 
-def load_config(root=ROOT):
+def load_config(root=None):
+    root = default_data_root() if root is None else Path(root)
     try:
-        config = json.loads((Path(root) / "config.json").read_text(encoding="utf-8-sig"))
+        config = json.loads((root / "config.json").read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return dict(port=18420, staleDays=7, defaultProjectId=None, projects=[])
     return normalize_config(config)
@@ -577,8 +590,8 @@ def view(state):
 
 
 class Board:
-    def __init__(self, root=ROOT, config=None, *, project=None, repo_path=None):
-        self.root = Path(root).resolve()
+    def __init__(self, root=None, config=None, *, project=None, repo_path=None):
+        self.root = default_data_root() if root is None else Path(root).resolve()
         self.settings = load_config(self.root) if config is None else normalize_config(config)
         self.config = resolve_project(self.settings, project, repo_path)
         self.id = self.config["id"]

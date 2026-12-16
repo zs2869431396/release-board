@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import os
 import secrets
 import socket
 import sys
@@ -250,6 +251,8 @@ class CloudTests(unittest.TestCase):
     def test_mcp_paths_and_local_only_routes(self):
         board = self.device("with spaces")
         local = self.start(server.create_server(board, port=0))
+        # Simulate a portable install with config and application files together.
+        self.enterContext(patch.object(server, "ROOT", board.root))
         self.assertEqual(self.request("/api/mcp-info", target=local)["pythonPath"], sys.executable)
         bundled = board.root / "runtime" / "python" / "python.exe"
         bundled.parent.mkdir(parents=True)
@@ -266,6 +269,32 @@ class CloudTests(unittest.TestCase):
                            ("/api/sync/quick-connect", {"code": "invalid"})):
             self.request(path, body, target=local, headers={"Origin": "https://example.org"}, status=403)
             self.request(path, body, headers=self.auth, status=404)
+
+    def test_external_data_root_and_bundled_mcp_paths(self):
+        app = self.root / "resources" / "app"
+        profile = self.root / "user data" / "Release Board"
+        with patch.dict(os.environ, RELEASE_BOARD_DATA_DIR=str(profile)):
+            local = self.start(server.create_server(port=0))
+        self.assertEqual(local.root, profile)
+        self.assertTrue(self.request("/api/state", target=local)["empty"])
+        for url, (file, _) in server.STATIC.items():
+            self.assertEqual(self.request(url, raw=True, target=local)[0], (ROOT / file).read_bytes())
+        self.assertFalse(profile.exists())
+        self.request("/api/sync/config", dict(sync=dict(deviceName="Laptop")), target=local)
+        self.assertEqual(load_config(profile)["sync"]["deviceName"], "Laptop")
+        self.assertTrue((profile / ".config.lock").is_file())
+        with patch.object(server, "ROOT", app):
+            for base in (profile, app.parent, app):
+                exe = base / "runtime" / "python" / "python.exe"
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+                info = self.request("/api/mcp-info", target=local)
+                python = sys.executable if base == profile else str(exe)
+                self.assertEqual(info["pythonPath"], python)
+                self.assertEqual(info["scriptPath"], str(app / "mcp_server.py"))
+                self.assertEqual(info["command"], f'"{python}" "{app / "mcp_server.py"}" --data-dir "{profile}"')
+                self.assertIn(info["command"], info["prompt"])
+        self.assertFalse((app / "config.json").exists())
 
     def test_two_devices_concurrent_edits_locks_history_and_deletion(self):
         a, b = self.device("A"), self.device("B")

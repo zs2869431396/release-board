@@ -1,0 +1,62 @@
+{
+  "name": "release-board",
+  "productName": "Release Board",
+  "version": "2.0.0",
+  "description": "Release Board · 发布看板",
+  "author": "Release Board contributors",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "set ELECTRON_RUN_AS_NODE=&& electron ."
+  },
+  "devDependencies": {
+    "electron": "43.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "io.github.releaseboard.desktop",
+    "productName": "Release Board",
+    "files": [
+      "main.js",
+      "preload.js",
+      "settings.js"
+    ],
+    "extraResources": [
+      {
+        "from": ".stage/backend",
+        "to": "backend"
+      },
+      {
+        "from": ".stage/runtime",
+        "to": "runtime"
+      }
+    ],
+    "win": {
+      "icon": "../assets/app.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Release Board",
+      "runAfterFinish": true,
+      "artifactName": "Release-Board-Setup.exe",
+      "uninstallDisplayName": "Release Board"
+    }
+  }
+}

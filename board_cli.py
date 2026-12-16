@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 from scanner import ScanError
-from state_store import (Board, Busy, Locked, NO_PROJECTS, PRIORITY, REQ_FIELDS, REQ_STATUS, ROOT, STATUS, SYNC_DEFAULTS,
-                         add_project, find_requirement, load_config, project_list, remove_project,
+from state_store import (Board, Busy, Locked, NO_PROJECTS, PRIORITY, REQ_FIELDS, REQ_STATUS, STATUS, SYNC_DEFAULTS,
+                         add_project, default_data_root, find_requirement, load_config, project_list, remove_project,
                          render, render_weekly_report, safe, view)
 
 
@@ -68,6 +68,8 @@ def parser():
     register.add_argument("--main-branch", dest="mainBranch")
     register.add_argument("--sync-enabled", action="store_true", default=argparse.SUPPRESS)
     commands.add_parser("project-remove", help="移除项目配置并保留历史").add_argument("id")
+    for command in (app, *commands.choices.values()):
+        command.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="指定看板配置与项目数据目录")
     for command in commands.choices.values():
         command.add_argument("--json", action="store_true")
     return app
@@ -76,7 +78,8 @@ def parser():
 def main(argv=None, board=None):
     args = parser().parse_args(argv)
     try:
-        root = board.root if board else ROOT
+        directory = vars(args).pop("data_dir", None)
+        root = board.root if board else (directory.expanduser().resolve() if directory else default_data_root())
         project, cwd = getattr(args, "project", None), getattr(args, "cwd", None)
         if args.action in ("sync-cloud", "sync-remote-projects"):
             from sync_engine import list_remote_projects, sync_all, sync_project

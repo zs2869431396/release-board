@@ -1,42 +1,78 @@
 :root {
-  color-scheme:dark;
-  --bg:#19191b; --side:#131315; --surface:#1d1d20; --soft:#252528;
-  --hover:#222225; --selected:#2b2b2e; --border:#303033; --line:#2b2b2e;
-  --ink:#f1f1f2; --body:#d5d5d8; --muted:#a1a1aa; --faint:#8d8d96;
-  --green:#67c99d; --amber:#e3b574; --risk:#28241e; --blue:#a5aff4; --red:#f29b99;
+  color-scheme:light;
+  --bg:#fff; --side:#f7f8fb; --surface:#fff; --soft:#f0f2f6;
+  --hover:#f6f8fc; --selected:#e9edff; --border:#dce0e9; --line:#e9ebf1;
+  --ink:#191f30; --body:#384155; --muted:#626d82; --faint:#747f94;
+  --green:#118464; --amber:#ae650e; --risk:#fff8eb; --blue:#465cd1; --red:#b63341;
+  --primary:#485ed8; --primary-hover:#394fc8; --intro:#f4f6fd; --thumb:#bdc4d2;
+  --shadow:0 1px 2px #17234408,0 3px 8px #17234404;
   --height:clamp(51px,6.8vh,64px); --gap:clamp(11px,1.9vh,22px);
 }
-[data-theme=light] {
-  color-scheme:light;
-  --bg:white; --side:#f7f7f8; --surface:white; --soft:#f1f1f3; --hover:#f7f7f8;
-  --selected:#eaeaec; --border:#dedee2; --line:#ececef; --ink:#202024; --body:#39393f;
-  --muted:#67676f; --faint:#777780; --green:#167958; --amber:#905911; --risk:#fff8eb; --blue:#5f68ae; --red:#ac3936;
+[data-theme=dark] {
+  color-scheme:dark;
+  --bg:#181a21; --side:#13151b; --surface:#1e212a; --soft:#282c37;
+  --hover:#222631; --selected:#282f4c; --border:#343a48; --line:#2a2f3b;
+  --ink:#f3f5fa; --body:#d8deeb; --muted:#a5aec2; --faint:#929cb2;
+  --green:#52c9a0; --amber:#f0b460; --risk:#30281e; --blue:#a0afff; --red:#ff949b;
+  --primary:#566be1; --primary-hover:#6478ed; --intro:#151823; --thumb:#484f60;
+  --shadow:0 1px 2px #0002,0 3px 8px #0001;
 }
 * {box-sizing:border-box}
 [hidden] {display:none!important}
-body {
-  margin:0;height:100dvh;display:flex;overflow:hidden;background:var(--bg);color:var(--ink);
-  font:13px/1.5 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
-  font-variant-numeric:tabular-nums;
+::-webkit-scrollbar {width:6px;height:6px}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner {background:transparent}
+::-webkit-scrollbar-thumb {background:color-mix(in srgb,var(--thumb) 55%,transparent);border-radius:8px}
+:hover::-webkit-scrollbar-thumb {background:var(--thumb)}
+::-webkit-scrollbar-thumb:hover {background:var(--faint)}
+@supports not selector(::-webkit-scrollbar) {
+  * {scrollbar-width:thin;scrollbar-color:var(--thumb) transparent}
 }
+html,body,.app-shell {overflow:hidden}
+body {
+  --bar-height:0px;
+  margin:0;height:100vh;height:100dvh;background:var(--bg);color:var(--ink);
+  font:13px/1.5 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums;
+  -webkit-font-smoothing:antialiased;
+}
+.app-shell {display:flex;height:calc(100vh - var(--bar-height));height:calc(100dvh - var(--bar-height))}
+.starting .app-shell {display:none}
+@media(min-width:720px){body:has(.app-titlebar:not([hidden])) {--bar-height:36px}}
+.app-titlebar {height:var(--bar-height);display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
+  -webkit-app-region:drag;user-select:none;background:var(--side);box-shadow:inset 0 -1px var(--border);
+  font-size:12px;color:var(--body)}
+.app-name {display:flex;align-items:center;gap:8px;padding-left:13px;font-weight:500}
+.app-titlebar button,.window-controls {-webkit-app-region:no-drag}
+#titleSync {padding:3px 10px;border:1px solid var(--border);border-radius:20px;background:var(--surface);
+  font-size:11px;color:var(--muted);line-height:16px}
+#titleSync:hover {border-color:var(--thumb);color:var(--ink)}
+.window-controls {justify-self:end;display:flex;height:100%}
+.window-controls button {width:46px;border-radius:0;color:var(--body)}
+.window-controls button:hover {background:var(--border)}
+.window-controls svg {width:12px;height:12px;stroke-width:1;stroke-linecap:butt;stroke-linejoin:miter}
+#closeWindow:hover {background:#e81123;color:white}
 h1,h2,h3,p {margin:0}
 button,input,textarea,select {font:inherit;color:inherit}
 button {border:0;background:transparent;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;
-  border-radius:6px;cursor:pointer;white-space:nowrap;transition:color .12s,background .12s}
+  border-radius:7px;cursor:pointer;white-space:nowrap;transition:color .12s,background .12s,border-color .12s,box-shadow .12s}
 button:hover {background:var(--hover);color:var(--ink)}
 button:disabled {cursor:wait;opacity:.75}
-input {margin:0;accent-color:var(--ink)}
+input {margin:0;accent-color:var(--primary)}
 input[type=checkbox],label,summary {cursor:pointer}
-:focus-visible {outline:2px solid var(--muted);outline-offset:2px}
+:focus-visible {outline:2px solid var(--blue);outline-offset:2px}
 svg {width:16px;height:16px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
-.outlined {background:var(--surface);border:1px solid var(--border);color:var(--body);padding:6px 11px;font-size:12px}
-.outlined:hover {background:var(--soft)}
-.sidebar {flex:0 0 192px;width:192px;display:flex;flex-direction:column;gap:16px;overflow:auto;
-  padding:0 11px 15px;background:var(--side);border-right:1px solid var(--line)}
+.outlined {background:var(--surface);border:1px solid var(--border);color:var(--body);padding:7px 12px;font-size:12px;
+  box-shadow:var(--shadow)}
+.outlined:hover {background:var(--soft);border-color:var(--thumb)}
+.sidebar {flex:0 0 212px;width:212px;display:flex;flex-direction:column;gap:17px;overflow:auto;
+  padding:0 14px 14px;background:var(--side);border-right:1px solid var(--border)}
+.sidebar>* {flex-shrink:0}
 .brand {display:flex;align-items:center;gap:10px;font-size:15px;font-weight:650;padding:21px 9px 0}
-.brand span {background:var(--ink);color:var(--side);width:24px;height:24px;border-radius:7px;display:grid;place-items:center}
-.brand svg {stroke-width:2.2}
-#menu,.starting :is(.sidebar,main) {display:none}
+#menu {display:none}
+@media(min-width:769px){
+  .app-titlebar:not([hidden])~.app-shell .brand {display:none}
+  .app-titlebar:not([hidden])~.app-shell .projectBar {margin-top:17px}
+}
 .cloud .brand {flex-wrap:wrap}
 .cloud .projectBar::after {right:12px}
 .cloudBadge,.devicePill {display:inline-flex;align-items:center;gap:5px;padding:2px 7px;background:var(--soft);
@@ -45,25 +81,28 @@ svg {width:16px;height:16px;flex:none;vertical-align:middle;fill:none;stroke:cur
 #unbound {font-size:11px;color:var(--muted)}
 #branchLabel {font-weight:inherit}
 .projectBar,.pathRow,.executionHead {display:flex;align-items:center;gap:8px}
-.projectBar {gap:3px;position:relative}
-.projectBar::after {content:"";position:absolute;right:40px;top:11px;width:5px;height:5px;
+.projectBar {gap:6px;position:relative}
+.projectBar>svg {position:absolute;left:10px;color:var(--blue);pointer-events:none}
+.projectBar::after {content:"";position:absolute;right:50px;top:14px;width:5px;height:5px;
   border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);pointer-events:none}
-#projectSelect,#addProject {border:1px solid var(--border);border-radius:6px;cursor:pointer;min-width:0;
-  color:var(--body);background:var(--surface);height:31px}
-#projectSelect {flex:1;appearance:none;padding:0 18px 0 7px;font-size:12px;text-overflow:ellipsis}
-#addProject {width:27px;color:var(--muted)}
+#projectSelect,#addProject {border:1px solid var(--border);border-radius:8px;cursor:pointer;min-width:0;
+  color:var(--ink);background:var(--surface);height:36px;box-shadow:var(--shadow)}
+#projectSelect {flex:1;appearance:none;padding:0 23px 0 32px;font-size:13px;font-weight:600;text-overflow:ellipsis}
+#addProject {width:32px;color:var(--muted)}
 #projectSelect:hover,#addProject:hover {background:var(--soft);color:var(--ink)}
-.environments {display:grid;gap:11px;padding:12px 8px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
-.env {display:flex;align-items:center;gap:5px;color:var(--muted);white-space:nowrap;font-size:11.5px}
+.environments {display:grid;gap:12px;padding:13px 11px;background:var(--surface);border:1px solid var(--line);border-radius:9px}
+.env {display:flex;align-items:center;gap:7px;color:var(--muted);white-space:nowrap;font-size:12px}
 .dot {display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;background:currentColor;color:var(--faint)}
 .env strong {font-size:11px;font-weight:500;margin-left:auto;letter-spacing:-.2px;overflow:hidden;text-overflow:ellipsis}
 .ok {color:var(--green)}
 .warn {color:var(--amber)}
 nav {display:grid;gap:4px}
-nav button,.foot #theme {justify-content:flex-start;padding:9px 10px;gap:10px;color:var(--muted);font-size:13px}
+nav button,.foot #theme {justify-content:flex-start;padding:10px 11px;gap:10px;color:var(--body);font-size:13px}
 nav button span {margin-left:auto;font-size:12px;color:var(--faint)}
-nav button[aria-current=page] {background:var(--selected);color:var(--ink);font-weight:600}
-nav button:hover,#theme:hover {color:var(--ink)}
+nav button svg {color:var(--muted)}
+nav button:hover,#theme:hover {color:var(--ink);background:var(--soft)}
+nav button[aria-current=page] {background:var(--selected);color:var(--blue);font-weight:600}
+nav button[aria-current=page] :is(svg,span) {color:inherit}
 .foot {margin-top:auto;display:flex;flex-direction:column;gap:8px}
 #warnings {font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);padding:4px 7px 13px;margin-bottom:6px}
 #warnings p {white-space:pre-line;overflow-wrap:anywhere;line-height:1.65;padding-top:7px}
@@ -87,41 +126,72 @@ nav button:hover,#theme:hover {color:var(--ink)}
 #syncSettings {gap:5px;border-top:1px solid var(--line);border-radius:0;padding:10px 3px}
 #syncStatus {font-size:11px;margin-left:auto;padding:2px 5px;background:var(--soft);border-radius:5px}
 .foot :is(#theme,#logout,#syncSettings):hover {color:var(--ink)}
-main {min-width:0;flex:1;display:flex;flex-direction:column}
+.main {min-width:0;min-height:0;flex:1;display:flex;flex-direction:column}
 .onboarding :is(.sidebar,main>header,#content) {display:none}
-.onboarding main {flex:1}
-#onboarding,#login {margin:0;flex:1;display:grid;place-items:center;overflow:auto;padding:20px;
+.onboarding .main {overflow:auto}
+#onboarding,#welcomeLocal {margin:0;min-height:100%}
+.cloud #onboarding,#login {display:grid;place-items:center;grid-template-columns:minmax(0,1fr);padding:20px;
   background:radial-gradient(ellipse at 50% 36%,color-mix(in srgb,var(--blue) 8%,transparent),transparent 66%)}
+#login {height:100%;overflow:auto}
 .welcomePanel {text-align:center;width:min(100%,460px);padding:44px 22px;border:1px solid var(--border);
   border-radius:18px;background:var(--surface);box-shadow:0 14px 48px #0001}
 .welcomePanel h1 {margin:19px 0 7px;font-size:clamp(20px,4vw,25px);letter-spacing:-.5px}
 .welcomePanel p {color:var(--body);font-size:15px}
 .welcomePanel small {display:block;font-size:12px;color:var(--muted)}
-.onboarding:not(.cloud) .welcomePanel {width:min(100%,480px);padding:0;background:none;border:0;box-shadow:none}
-#onboarding {grid-template-columns:minmax(0,1fr)}
-#welcome {margin:12px 0 26px}
-#welcomeLocal {display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
-.welcomeCard {text-align:left;padding:24px 26px;background:var(--surface);border-radius:14px;
-  border:1px solid var(--border);box-shadow:0 5px 25px #00000008}
-.welcomeCard h2 {color:var(--ink);font-size:16px;gap:10px}
-.welcomeCard h2 svg {width:20px;height:20px;color:var(--blue)}
-#connectForm {display:grid;gap:17px;grid-template-columns:minmax(0,1fr)}
-#connectForm p {margin-top:-10px;font-size:13px;color:var(--muted)}
-#connectForm input,#quickConnect,#firstProject {height:42px;border-radius:8px;font-size:14px}
-#connectForm input {padding-inline:12px}
-#connectForm .label {font-size:13px;color:var(--body)}
-#quickConnect {margin-top:3px}
-.localCard {display:flex;align-items:center;justify-content:space-between;gap:14px;padding-block:20px}
-.localCard h2 {font-size:15px}
-.localCard h2 svg {color:var(--muted)}
-#firstProject {height:38px;font-size:13px}
-#firstSync,#emptyLogout {margin-top:16px;padding:8px 12px;color:var(--body)}
-#firstSync {justify-self:center;margin-top:0;color:var(--muted);font-size:12px}
-@media(max-width:510px){
-  #onboarding {padding:16px}
-  .welcomeCard {padding:20px 16px}
-  .welcomeCard h2 {font-size:14px;gap:7px}
-  .localCard {display:grid}
+#emptyLogout {margin-top:16px;padding:8px 12px;color:var(--body)}
+
+/* The two panels share the full viewport, including at compact desktop sizes. */
+#welcomeLocal {display:grid;grid-template-columns:44% minmax(0,1fr);font-size:clamp(13px,1.25vw,14px)}
+.welcomeIntro,.welcomeConnect {display:grid;grid-template-columns:minmax(0,1fr);place-items:center;
+  padding:28px clamp(22px,4.7vw,72px)}
+.welcomeIntro {background:var(--intro);border-right:1px solid var(--border)}
+.welcomeIntro>div {width:min(100%,354px)}
+#welcomeLogo {display:block;filter:drop-shadow(0 4px 6px #405ed329)}
+#welcome {font-size:clamp(26px,2.6vw,30px);line-height:1.35;margin:clamp(12px,2.4vh,19px) 0 5px}
+.welcomeIntro p {color:var(--muted);font-size:14px}
+.welcomeIntro ul {list-style:none;padding:0;display:grid;gap:clamp(11px,2vh,17px);
+  margin:clamp(23px,5vh,40px) 0 clamp(26px,6vh,52px);color:var(--body)}
+.welcomeIntro li {display:flex;align-items:center;gap:10px}
+.welcomeIntro li svg {color:var(--blue);stroke-width:2.5;background:color-mix(in srgb,var(--blue) 11%,transparent);
+  border-radius:50%;width:18px;height:18px;padding:2px}
+.localCard {padding:clamp(14px,2.6vh,20px);background:var(--surface);border:1px solid var(--border);
+  box-shadow:var(--shadow);border-radius:12px}
+.localCard h2 {font-size:14px;color:var(--ink);margin-bottom:12px}
+#firstProject {height:39px;width:100%;font-size:13px;gap:9px;font-weight:500}
+#firstProject svg {color:var(--muted);width:17px;height:17px}
+.welcomeConnect {position:relative;padding-inline:clamp(26px,6vw,92px)}
+#welcomeTheme {position:absolute;right:16px;top:14px;width:32px;height:32px;color:var(--muted)}
+#welcomeTheme:hover {background:var(--soft);color:var(--ink)}
+#welcomeTheme svg {width:18px;height:18px}
+#connectForm {display:grid;width:min(100%,406px);gap:clamp(17px,3.4vh,24px);grid-template-columns:minmax(0,1fr)}
+.connectHeading {margin-bottom:clamp(6px,1.5vh,13px)}
+.connectHeading h2 {color:var(--ink);font-size:clamp(20px,2.1vw,24px);gap:10px}
+.connectHeading h2 svg {width:1.2em;height:1.2em;color:var(--blue);stroke-width:1.8}
+.connectHeading p {margin-top:9px;color:var(--muted);font-size:13px}
+#connectForm .label {font-size:13px;color:var(--body);margin-bottom:8px}
+.welcomeInput {display:flex;align-items:center;position:relative}
+.welcomeInput svg {position:absolute;left:14px;pointer-events:none;color:var(--faint);width:17px;height:17px}
+.welcomeInput:focus-within svg {color:var(--blue)}
+#connectForm .welcomeInput input,#quickConnect {height:clamp(42px,7.4vh,46px);border-radius:8px;font-size:14px}
+#connectForm .welcomeInput input {padding-inline:40px 12px;background:var(--surface);box-shadow:0 1px 2px #17234408}
+#connectForm input::placeholder {color:var(--faint)}
+#connectForm #connectError {overflow-wrap:anywhere;margin-block:-6px}
+#quickConnect {margin-top:5px;gap:10px}
+#quickConnect svg,#firstSync svg {order:1}
+#firstSync {justify-self:center;font-size:13px;color:var(--muted);gap:3px;padding:5px 8px;margin-top:-6px}
+#firstSync svg {width:14px;height:14px}
+#firstSync:hover {color:var(--blue)}
+@media(max-width:719px){
+  .app-titlebar {display:none}
+  #welcomeLocal {grid-template-columns:minmax(0,1fr)}
+  .welcomeIntro,.welcomeConnect {padding:30px 20px}
+  .welcomeIntro {border-right:0;border-bottom:1px solid var(--border)}
+  .welcomeIntro>div {width:min(100%,406px)}
+  #welcomeLogo {width:40px;height:40px}
+  .welcomeIntro ul {margin:20px 0;gap:10px}
+  #welcomeLocal {position:relative}
+  .welcomeConnect {position:static}
+  #firstProject {height:44px}
 }
 #loginForm {width:min(100%,394px);padding:34px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
 #loginForm img {justify-self:center}
@@ -130,17 +200,17 @@ main {min-width:0;flex:1;display:flex;flex-direction:column}
 #loginForm .error,#syncForm .error,#connectForm .error {color:var(--red);font-size:12px;text-align:left}
 header,.sectionHead,.drawerTop,.line,.textRow,#tools,#tools label,.label,.copyBtns,.checkLabel {display:flex;align-items:center}
 header,.sectionHead,.drawerTop {justify-content:space-between}
-header {border-bottom:1px solid var(--border);padding:0 30px;gap:12px;min-height:64px;flex-wrap:wrap}
-h1 {font-weight:650;font-size:18px;letter-spacing:-.25px}
-#tools {gap:14px;color:var(--muted);font-size:12px;flex-wrap:wrap}
+header {border-bottom:1px solid var(--line);padding:0 30px;gap:12px;min-height:68px;flex-wrap:wrap;flex:none}
+h1 {font-weight:650;font-size:20px;letter-spacing:-.25px}
+#tools {gap:10px;color:var(--muted);font-size:12px;flex-wrap:wrap}
 #tools label {gap:7px}
 #searchBox {border:1px solid var(--border);padding:6px 8px;border-radius:6px}
 #searchBox:focus-within {border-color:var(--muted)}
 #search {outline:none;background:none;border:none;width:135px;padding:0;color:var(--ink)}
-#content {min-height:0;overflow:auto;padding:0 30px 18px;scrollbar-width:thin;scrollbar-color:var(--border) transparent;outline:0}
+#content {min-height:0;overflow:auto;padding:0 30px 18px;outline:0}
 section {margin-top:var(--gap)}
-.sectionHead {min-height:34px;padding-bottom:7px;gap:8px;border-bottom:1px solid var(--border)}
-h2 {display:flex;align-items:center;gap:9px;font-size:13px;color:var(--body);font-weight:600}
+.sectionHead {min-height:34px;padding-bottom:7px;gap:8px;border-bottom:1px solid var(--line)}
+h2 {display:flex;align-items:center;gap:9px;font-size:14px;color:var(--ink);font-weight:600}
 h2 small {font:500 11.5px/18px "Segoe UI",sans-serif;padding:0 6px;color:var(--muted);background:var(--soft);border-radius:5px}
 .sectionHead button {font-size:12px;color:var(--muted);padding:3px 5px;gap:5px}
 .sectionHead button:hover {color:var(--ink)}
@@ -159,7 +229,7 @@ h2 svg {width:15px;height:15px;color:var(--muted)}
 .title,.sub {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .title {font-size:14px;font-weight:600;line-height:21px;letter-spacing:.05px}
 .sub {font-size:12px;color:var(--muted);line-height:18px}
-.tag {color:var(--muted);font-size:11.5px;font-weight:400;border:1px solid var(--border);
+.tag {color:var(--muted);background:var(--side);font-size:11.5px;font-weight:400;border:1px solid var(--line);
   line-height:20px;padding:0 8px;border-radius:6px;white-space:nowrap;max-width:35%;overflow:hidden;text-overflow:ellipsis}
 time {font-size:12px;color:var(--faint);width:43px;text-align:right;white-space:nowrap}
 .check {position:relative;flex:none;width:16px;height:16px;margin-left:3px;cursor:pointer}
@@ -183,7 +253,7 @@ time {font-size:12px;color:var(--faint);width:43px;text-align:right;white-space:
 #context {display:flex;align-items:center;gap:8px;font-weight:600}
 #close {color:var(--muted);width:28px;height:28px}
 #close:hover {background:var(--selected)}
-#detail {padding:21px;overflow-y:auto;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:21px;flex:1;scrollbar-width:thin}
+#detail {padding:21px;overflow-y:auto;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:21px;flex:1}
 #detail h3 {font-size:17px;line-height:1.55;font-weight:600}
 .label {font-weight:550;font-size:12px;color:var(--muted);margin-bottom:7px}
 #detail textarea {display:block;width:100%;background:var(--bg);font-size:13px;line-height:1.65;resize:vertical;
@@ -192,8 +262,9 @@ time {font-size:12px;color:var(--faint);width:43px;text-align:right;white-space:
 #detail small {display:block;font-size:11.5px;color:var(--faint);margin-top:6px}
 .seg {display:grid;grid-template-columns:repeat(3,1fr);background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:3px;gap:3px}
 .seg button {font-size:12px;padding:6px 0;color:var(--muted)}
-.seg button[aria-pressed=true],.solid {color:var(--bg);background:var(--ink);font-weight:600}
-.solid:hover {background:var(--body);color:var(--bg)}
+.seg button[aria-pressed=true] {color:var(--bg);background:var(--ink);font-weight:600}
+.solid {color:white;background:var(--primary);font-weight:600;box-shadow:0 1px 3px #263da329}
+.solid:hover {background:var(--primary-hover);color:white}
 .copyBtns {gap:8px;margin-top:auto}
 .copyBtns button {flex:1;font-size:12px;padding:8px 4px}
 .checkLabel {gap:8px}
@@ -209,28 +280,40 @@ code {font:12px/1.6 Consolas,monospace}
   z-index:6;border-radius:8px;padding:8px 15px;font-size:12px;box-shadow:0 4px 25px #0002}
 
 /* Requirements share the board's type, separators, controls and side panel. */
-#addReq,#saveReq {padding:7px 13px;font-size:12px}
+#addReq,#saveReq {padding:8px 14px;font-size:12px}
 .dot.doing {color:var(--blue)}
 .dot.testing {color:var(--amber)}
 .dot.done {color:var(--green)}
 .dot.todo {background:none;border:1px solid currentColor}
-.reqOverview,.reqFilters,.reqTitle,.pills,.dialogActions,.dialogTop,.reqActions,.sessionLink,.reqBanner,.timeline {
+.reqFilters,.reqTitle,.pills,.dialogActions,.dialogTop,.reqActions,.sessionLink,.reqBanner,.timeline {
   display:flex;align-items:center;gap:8px}
-.reqOverview {min-height:46px;border-bottom:1px solid var(--line);flex-wrap:wrap;gap:4px 14px}
-.reqOverview h2 {margin-right:8px}
-.reqOverview button {padding:5px 6px;color:var(--muted);font-size:12px}
-.reqOverview button:hover,.reqFilters button:hover {color:var(--ink)}
-.reqOverview strong {font-weight:600;color:var(--ink)}
+.reqOverview {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:clamp(8px,1.2vw,16px);margin-top:20px}
+.reqOverview button {--stage:var(--muted);display:grid;grid-template-columns:1fr auto;justify-items:start;
+  padding:13px 16px;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:11px;
+  color:var(--muted);box-shadow:var(--shadow);font-size:13px}
+.reqOverview [data-stage=doing] {--stage:var(--blue)}
+.reqOverview [data-stage=testing] {--stage:var(--amber)}
+.reqOverview [data-stage=done] {--stage:var(--green)}
+.reqOverview button span {display:inline-flex;align-items:center;gap:7px;font-weight:500;color:var(--body)}
+.reqOverview span svg {width:17px;height:17px;color:var(--stage);stroke-width:2}
+.reqOverview button>svg {grid-area:1/2;color:var(--faint);width:14px;height:14px}
+.reqOverview strong {font:650 27px/1.15 "Segoe UI Variable Display","Segoe UI",sans-serif;color:var(--ink)}
+.reqOverview button:hover {border-color:color-mix(in srgb,var(--stage) 46%,var(--border));
+  background:color-mix(in srgb,var(--stage) 4%,var(--surface));box-shadow:0 2px 8px #18295810}
+.reqOverview button:hover>svg {color:var(--stage)}
+.reqFilters button:hover {color:var(--ink)}
 .reminders {display:flex;align-items:center;flex-wrap:wrap;gap:4px 18px;padding:7px 0 2px}
 .reminders button {color:var(--muted);font-size:12px;padding:4px 6px;white-space:normal;text-align:left}
 .reminders button:hover {color:var(--ink)}
 .reminders svg {width:14px;height:14px;color:var(--faint)}
 .reminders button svg:first-child {color:var(--amber)}
-@media(min-height:806px) and (max-height:900px){
-  #content[data-page=overview] {--gap:10px;--height:clamp(50px,6.05vh,55px)}
+@media(min-width:769px) and (min-height:806px) and (max-height:900px){
+  header,.drawerTop {min-height:62px}
+  #content[data-page=overview] {--gap:10px;--height:clamp(46px,5.55vh,50px);padding-bottom:10px}
+  .reqOverview {margin-top:17px}
   [data-page=overview] .sectionHead {min-height:31px;padding-bottom:5px}
-  [data-page=overview] .textRow {padding-block:5px}
-  [data-page=overview] .compact .textRow {min-height:clamp(33px,4.1vh,37px)}
+  [data-page=overview] .textRow {padding-block:3px}
+  [data-page=overview] .compact .textRow {min-height:clamp(31px,3.75vh,34px)}
 }
 .reqFilters {gap:3px;flex-wrap:wrap;margin-top:19px;padding:3px;width:fit-content;border:1px solid var(--line);
   border-radius:8px;background:var(--side)}
@@ -258,16 +341,19 @@ code {font:12px/1.6 Consolas,monospace}
 .linkedReq svg {color:var(--muted);width:13px}
 
 dialog {width:min(454px,94vw);background:var(--surface);color:var(--ink);padding:0;border:1px solid var(--border);
+  inset:var(--bar-height) 0 0;max-height:calc(100dvh - var(--bar-height) - 28px);
   border-radius:13px;box-shadow:0 24px 72px #0003}
-dialog::backdrop {background:#0007}
+dialog::backdrop {background:#10162566}
 dialog form {display:grid;grid-template-columns:minmax(0,1fr);padding:22px 24px;gap:16px}
 .dialogTop {justify-content:space-between}
 .dialogTop h2 {font-size:16px;color:var(--ink)}
-.dialogTop button,.dialogActions button {color:var(--muted);padding:6px}
+.dialogTop button,.dialogActions button:not(.solid) {color:var(--muted);padding:6px}
 .dialogActions {border-top:1px solid var(--border);padding-top:16px;gap:14px}
 .dialogActions span {margin-right:auto;color:var(--faint);font-size:12px}
-#saveReq,#saveProject {color:var(--bg);padding:7px 21px;font-size:12px}
+#saveReq,#saveProject {padding:7px 21px;font-size:12px}
 #reqError,#projectError {color:var(--red);font-size:12px;overflow-wrap:anywhere}
+#projectDialog {width:min(520px,94vw)}
+#projectForm .pathRow button {height:36px}
 #projectForm .pair {grid-template-columns:repeat(2,minmax(0,1fr))}
 #projectForm .dialogActions {justify-content:flex-end}
 #deleteProject {color:var(--red);font-size:12px;margin-right:auto}
@@ -286,7 +372,8 @@ dialog form :is(input:not([type=radio],[type=checkbox]),select,textarea),#loginF
   display:block;width:100%;min-width:0;padding:7px 9px;border:1px solid var(--border);
   background:var(--bg);border-radius:6px;outline:none;line-height:1.5}
 #reqForm textarea {resize:vertical}
-dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm input:focus,#drawer.requirement :is(input,select,textarea):focus {border-color:var(--muted)}
+dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm .welcomeInput input:focus,
+#drawer.requirement :is(input,select,textarea):focus {border-color:var(--blue);box-shadow:0 0 0 3px color-mix(in srgb,var(--blue) 12%,transparent)}
 #drawer.requirement {width:392px;flex-basis:392px}
 #drawer.requirement #context {letter-spacing:.3px;font-size:12px;color:var(--muted)}
 .requirement #detail {padding:18px 21px;gap:clamp(11px,1.65vh,17px)}
@@ -302,7 +389,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
 #drawer.requirement #recentSession {width:57%;padding:5px 6px;font-size:12px;text-overflow:ellipsis;color:var(--body);cursor:pointer}
 .sessionHistory {padding-top:7px;border-top:1px solid var(--line)}
 #detail .sessionHistory h3 {font-size:12px;color:var(--muted);font-weight:550}
-.sessionHistory ul {padding:0;margin:3px 0 0;max-height:75px;overflow-y:auto;scrollbar-width:thin}
+.sessionHistory ul {padding:0;margin:3px 0 0;max-height:75px;overflow-y:auto}
 .sessionHistory li {display:grid;align-items:center;gap:7px;grid-template-columns:auto minmax(0,1fr) auto 24px;
   height:25px;font-size:12px;color:var(--body)}
 .sessionHistory span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -331,7 +418,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
 .deviceSection summary>svg,#syncForm summary svg {color:var(--muted);width:14px}
 .deviceSection[open] summary>svg,#syncForm [open] summary svg {transform:rotate(90deg)}
 .deviceSection summary:hover h2,#syncForm summary:hover {color:var(--ink)}
-[data-page=overview] .deviceSection>div {max-height:178px;overflow:auto;scrollbar-width:thin}
+[data-page=overview] .deviceSection>div {max-height:178px;overflow:auto}
 .deviceRow,.remoteRow {display:flex;align-items:center;gap:16px;min-height:43px;padding:6px 5px;
   font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
 .deviceRow .title {margin-right:auto;color:var(--body);font-size:13px;font-weight:500}
@@ -348,7 +435,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
 #syncForm .timer input:checked+span {background:var(--green)}
 #syncForm .timer input:checked+span:after {background:var(--bg)}
 #syncForm .timer span {flex:none}
-#syncProjects,#remoteProjects {font-size:12px;color:var(--muted);margin-top:6px;max-height:156px;overflow:auto;scrollbar-width:thin}
+#syncProjects,#remoteProjects {font-size:12px;color:var(--muted);margin-top:6px;max-height:156px;overflow:auto}
 #syncProjects p {padding:5px 0}
 .projectToggle {gap:12px;padding:9px 3px;border-bottom:1px solid var(--line)}
 .projectToggle strong,.remoteRow strong {font-weight:500;font-size:13px;color:var(--ink);overflow-wrap:anywhere;margin-right:auto}
@@ -368,7 +455,7 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
 #syncForm .dialogActions {gap:12px}
 #syncForm .dialogActions button {font-size:12px;padding:8px 12px}
 #syncForm #testSync {padding-inline:0 8px;margin-right:auto}
-#syncForm #saveSync {color:var(--bg);padding-inline:20px}
+#syncForm #saveSync {padding-inline:20px}
 @media(max-height:930px){
   .requirement #detail {padding-block:12px;gap:9px}
   #drawer.requirement :is(input,select,textarea) {padding-block:5px}
@@ -386,15 +473,38 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   body:has(#drawer:not([hidden])) #tools{gap:9px}
   body:has(#drawer:not([hidden])) #search{width:100px}}
 @media(max-width:1079px){
-  #drawer {position:fixed;inset:0 0 0 auto;width:380px;box-shadow:-12px 0 36px #0002}
-  #shade {position:fixed;inset:0;background:#0005;z-index:3}
+  #drawer {position:fixed;inset:var(--bar-height) 0 0 auto;width:380px;box-shadow:-12px 0 36px #0002}
+  #shade {position:fixed;inset:var(--bar-height) 0 0;background:#0005;z-index:3}
   #content,header {padding-inline:20px}
+  .sidebar {flex-basis:190px;width:190px;padding-inline:10px}
+  .reqOverview button {padding-inline:12px}
 }
 @media(max-height:805px){:root{--height:53px;--gap:12px}header,.drawerTop{min-height:54px}
   .textRow{padding-block:5px}.sectionHead{min-height:30px;padding-bottom:5px}.compact .textRow{min-height:34px}}
+/* On short, wide windows keep branch names and notes on the same line. */
+@media(min-width:1000px) and (max-height:805px){
+  #content[data-page=overview] {--gap:10px;padding-bottom:12px}
+  .reqOverview {margin-top:16px}
+  .reqOverview button {padding-block:10px}
+  .reminders {padding-block:5px 0}
+  [data-page=overview] .compact .textRow {min-height:29px;padding-block:3px}
+  [data-page=overview] [data-kind=branch] .textRow {min-height:34px;padding-block:4px}
+  [data-page=overview] [data-kind=branch] .text {
+    grid-template-columns:min(40%,16vw,200px) minmax(0,1fr);align-items:center;gap:16px}
+  [data-page=overview] [data-kind=branch] .title {font-size:13px;font-weight:550}
+}
+@media(max-height:650px) and (min-width:769px){
+  .sidebar {gap:10px;padding-bottom:8px}
+  .app-titlebar:not([hidden])~.app-shell .projectBar {margin-top:10px}
+  nav {gap:2px}
+  nav button {padding-block:6px}
+  .foot {gap:3px}
+  #projectForm {gap:10px;padding-block:14px}
+  #projectForm .label {margin-bottom:4px}
+}
 @media(max-width:768px){
-  body {flex-direction:column;overflow:auto}
-  .sidebar {width:100%;flex:none;padding:6px 16px 12px;gap:7px;border:0;border-bottom:1px solid var(--line)}
+  .app-shell {flex-direction:column}
+  .sidebar {width:100%;max-height:100%;flex:none;padding:6px 16px 12px;gap:7px;border:0;border-bottom:1px solid var(--line)}
   .brand {padding:0;gap:9px}
   .brand #menu {display:flex;margin-left:auto;width:44px;height:44px;color:var(--body)}
   #menu svg {width:19px;height:19px;stroke-width:1.7}
@@ -403,11 +513,11 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   #warnings,#stamp,#syncSettings {grid-column:1/-1}
   .projectBar {gap:8px}
   #projectSelect,#addProject {height:44px;font-size:14px}
-  #projectSelect {padding-inline:12px 26px}
+  #projectSelect {padding-inline:34px 26px}
   #addProject {width:44px}
   .projectBar::after {top:17px;right:66px}
   .cloud .projectBar::after {right:16px}
-  main {flex:none}
+  .main {overflow:auto}
   header {padding:12px 16px;gap:8px}
   #tools {gap:8px;flex:1 0 100%}
   #tools :is(button,label),nav button,.foot button,.sectionHead,dialog button,#detail button,
@@ -416,10 +526,13 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   #tools button svg {display:none}
   #searchBox {flex:1 0 100%}
   #search {width:100%;min-width:0}
-  #content {overflow:visible;padding-inline:16px}
-  .reqOverview {padding-block:4px;gap:0;display:grid;grid-template-columns:repeat(4,1fr)}
-  .reqOverview h2 {display:none}
-  .reqOverview button {gap:5px;padding-inline:0}
+  #content {flex:none;overflow:visible;padding-inline:16px}
+  .reqOverview {margin-top:14px;gap:7px}
+  .reqOverview button {display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 2px;font-size:12px}
+  .reqOverview button>svg {display:none}
+  .reqOverview button span {gap:4px}
+  .reqOverview span svg {width:14px;height:14px}
+  .reqOverview strong {font-size:22px}
   .reqFilters {width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
   .reqFilters button {padding-inline:2px}
   .reqLine {flex-wrap:wrap;gap:0;padding:0}
@@ -435,7 +548,6 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   .deviceRow span.devicePill {max-width:112px;justify-self:end}
   .deviceRow time,.deviceRow>span:not(.devicePill,.title) {font-size:11.5px;color:var(--muted)}
   [data-page=overview] .deviceSection>div {max-height:none}
-  body:has(#drawer:not([hidden])) {overflow:hidden}
   #drawer,#drawer.requirement {width:100%;max-width:100%;border:none}
   #close {width:44px}
   #detail,.requirement #detail {padding:16px;gap:14px}
@@ -457,5 +569,9 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   #syncForm .dialogActions button,#syncForm #saveSync {padding-inline:8px}
   .remoteRow button {padding-inline:6px}
   #loginForm h1 {font-size:18px}
+}
+@media(max-width:480px){
+  #projectForm .pathRow {flex-wrap:wrap}
+  #projectForm .pathRow button {flex:auto}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

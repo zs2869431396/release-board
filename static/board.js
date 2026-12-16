@@ -2,6 +2,13 @@
 const $ = id => document.getElementById(id);
 const glyph = {
   cloud:"M6 18a5 5 0 0 1-.6-9.96A7 7 0 0 1 19 10a4 4 0 0 1-1 8Z",
+  layers:"m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
+  folder:"M3 19V5a1 1 0 0 1 1-1h5l2.5 3H20a1 1 0 0 1 1 1v2H6l-3 9h16l3-9h-2",
+  key:"M14.5 14.5a6 6 0 1 0-5-5L3 16v5h5v-3h3v-2zM16.5 7.5h.01",
+  tick:"m5 12 4.5 4.5L19 7",
+  todo:"M21 12a9 9 0 1 1-9-9m4 1 2 1m2 3 .5 1",
+  doing:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7a5 5 0 0 1 0 10Z",
+  testing:"M9 3h6M10 3v6l-6 9a2 2 0 0 0 2 3h12a2 2 0 0 0 2-3l-6-9V3M7 14h10",
   menu:"M3 5h18M3 12h18M3 19h18",
   logout:"M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
   plus:"M5 12h14M12 5v14",
@@ -29,6 +36,8 @@ const glyph = {
   merge: 'M6 4v13m0-10c0 6 12 0 12 10M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
 };
 const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${glyph[name]}"/></svg>`;
+const desktop = window.releaseBoardDesktop;
+const desktopPreview = new URLSearchParams(location.search).get("desktopPreview")==="1";
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, c =>
   ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"})[c]);
 const e = escapeHTML;
@@ -89,8 +98,28 @@ function report(error) {
   if ($("login").hidden) toast(error instanceof TypeError ? "服务连接失败，请检查网络后重试。" : error.message, true);
 }
 
+function setMaximized(maximized) {
+  const button=$("maximizeWindow");
+  button.title=maximized?"还原":"最大化";
+  button.setAttribute("aria-label",button.title);
+  button.querySelector("path").setAttribute("d",maximized
+    ?"M1.5 3.5h7v7h-7zM3.5 3.5v-2h7v7h-2":"M1.5 1.5h9v9h-9z");
+}
+
+function setupDesktop() {
+  if (cloud || !(desktop?.isElectron || desktopPreview) || !$("titlebar").hidden) return;
+  $("titlebar").hidden=false;
+  if (!desktop?.isElectron) return;
+  $("minimizeWindow").onclick=()=>desktop.minimize?.();
+  $("maximizeWindow").onclick=()=>desktop.toggleMaximize?.();
+  $("closeWindow").onclick=()=>desktop.close?.();
+  desktop.onMaximizedChanged?.(setMaximized);
+  if (typeof desktop.isMaximized==="function") Promise.resolve(desktop.isMaximized()).then(setMaximized).catch(report);
+}
+
 function showLogin() {
   cloud=true;
+  $("titlebar").hidden=true;
   document.body.classList.add("starting");
   $("login").hidden=false;
   $("loginError").hidden=true;
@@ -153,6 +182,7 @@ function projectApi(path,payload,project=model?.projectId) {
 function renderProjects() {
   const picker=$("projectSelect");
   document.body.classList.toggle("cloud",cloud);
+  $("browseProject").hidden=cloud || !desktop?.pickDirectory;
   $("addProject").hidden=$("syncSettings").hidden=$("welcomeLocal").hidden=cloud;
   $("logout").hidden=$("welcomeCloud").hidden=document.querySelector(".cloudBadge").hidden=!cloud;
   picker.replaceChildren(...catalog.projects.map(p=>new Option(p.name,p.id)));
@@ -161,8 +191,10 @@ function renderProjects() {
   $("onboarding").hidden=!firstRun;
   if (firstRun) {
     document.title="Release Board · 发布看板";
-    $("welcome").textContent=cloud?"欢迎使用 Release Board":"欢迎使用发布看板";
-    if (!cloud) $("firstDeviceName").value=model.sync.deviceName;
+    if (!cloud) {
+      $("firstDeviceName").value=model.sync.deviceName;
+      renderSyncStatus();
+    }
     $("content").replaceChildren();
     selected=null;
     renderDrawer(true);
@@ -208,8 +240,11 @@ async function switchProject(id,projects=catalog) {
 function theme(light) {
   document.documentElement.dataset.theme = light ? "light" : "dark";
   localStorage.theme = document.documentElement.dataset.theme;
-  $("theme").innerHTML = icon(light ? "moon" : "sun") + (light ? "切换深色模式" : "切换浅色模式");
-  $("theme").title = light ? "切换至深色" : "切换至浅色";
+  const label=light?"切换深色模式":"切换浅色模式";
+  $("welcomeTheme").innerHTML=icon(light?"moon":"sun");
+  $("welcomeTheme").setAttribute("aria-label",label);
+  $("theme").innerHTML=$("welcomeTheme").innerHTML+label;
+  $("welcomeTheme").title=$("theme").title=label;
 }
 
 const titleFor=b=>b.summary || b.latestSubject || b.key;
@@ -316,8 +351,9 @@ function machineRow(slot) {
 }
 
 function reqOverview() {
-  return `<div class="reqOverview"><h2>${icon("tasks")}需求闭环</h2>${["todo","doing","testing","done"].map(key=>
-    `<button data-stage="${key}">${dot(key)}${stages[key]}<strong>${reqCount(key)}</strong></button>`).join("")}</div>`;
+  return `<div class="reqOverview" role="group" aria-label="需求进度">${["todo","doing","testing","done"].map(key=>
+    `<button data-stage="${key}"><span>${icon(key==="done"?"check":key)}${stages[key]}</span>
+      <strong>${reqCount(key)}</strong>${icon("right")}</button>`).join("")}</div>`;
 }
 
 function reminders() {
@@ -622,6 +658,7 @@ function navigate(name,stage="open") {
   page=name;selected=null;
   reqFilter=stage;
   $("search").value="";
+  document.querySelector(".main").scrollTop=0;
   $("content").scrollTop=0;
   render();
 }
@@ -728,6 +765,7 @@ async function poll() {
       const status=await api("auth/status");
       cloud=status.mode==="cloud";
       if (cloud && !status.authenticated) return showLogin();
+      setupDesktop();
       await loadBoard();
       return;
     }
@@ -899,7 +937,9 @@ function renderSyncStatus() {
   const today=new Date(lastSyncedAt).toDateString()===new Date().toDateString();
   status.className=error?"warn":synced?"ok":"";
   status.textContent=error?"同步异常":synced?"已同步 "+(today?stamp.slice(6):stamp.slice(0,5)):"仅本地";
-  $("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"云同步设置");
+  $("titleSync").querySelector(".dot").className="dot "+status.className;
+  $("titleSyncLabel").textContent=error?"同步异常":synced?"云同步正常":"仅本地";
+  $("titleSync").title=$("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"云同步设置");
 }
 
 const syncForm=$("syncForm"), syncDialog=$("syncDialog");
@@ -962,7 +1002,7 @@ function syncConfig(body) {
 }
 
 async function openSync() {
-  if (cloud || syncBusy || syncDialog.open) return;
+  if (cloud || !model || switching || syncBusy || syncDialog.open) return;
   try {
     const project=model.projectId;
     const settings=await syncConfig();
@@ -1021,7 +1061,9 @@ $("connectForm").onsubmit=async event=>{
   error.hidden=true;
   saving++;
   controls.forEach(control=>control.disabled=true);
-  $("quickConnect").textContent="正在连接并导入…";
+  const label=$("quickConnect").querySelector("span");
+  const original=label.textContent;
+  label.textContent="正在连接并导入…";
   try {
     await connectWithCode($("pairingCode"),$("firstDeviceName"));
   } catch (err) {
@@ -1030,7 +1072,7 @@ $("connectForm").onsubmit=async event=>{
   } finally {
     saving--;
     controls.forEach(control=>control.disabled=false);
-    $("quickConnect").textContent="一键连上并导入";
+    label.textContent=original;
   }
 };
 
@@ -1058,7 +1100,7 @@ $("syncCode").onkeydown=event=>{
     $("pairSync").click();
   }
 };
-$("firstSync").onclick=$("syncSettings").onclick=openSync;
+$("titleSync").onclick=$("firstSync").onclick=$("syncSettings").onclick=openSync;
 $("closeSync").onclick=()=>syncDialog.close();
 syncDialog.oncancel=event=>{ if (syncBusy) event.preventDefault() };
 syncDialog.onclose=()=>{
@@ -1112,7 +1154,8 @@ $("remoteProjects").onclick=event=>{
 
 const projectDialog=$("projectDialog"), projectForm=$("projectForm");
 $("projectSelect").onchange=event=>switchProject(event.target.value).catch(report);
-$("firstProject").onclick=$("addProject").onclick=()=>{
+function openProject() {
+  if (cloud || projectDialog.open) return;
   projectForm.reset();
   $("projectAlias").hidden=true;
   $("projectError").hidden=true;
@@ -1120,7 +1163,29 @@ $("firstProject").onclick=$("addProject").onclick=()=>{
   $("deleteProject").hidden=!current || current.id===catalog.defaultProjectId;
   $("deleteProject").title=current?"移除「"+current.name+"」":"";
   projectDialog.showModal();
-};
+}
+
+async function pickProject(event) {
+  if (cloud) return;
+  if (!desktop?.pickDirectory) return openProject();
+  const button=event.currentTarget;
+  button.disabled=true;
+  try {
+    const selection=await desktop.pickDirectory();
+    const directory=typeof selection==="string"?selection:selection?.filePaths?.[0];
+    if (!directory || selection.canceled) return;
+    if (button===$("firstProject")) openProject();
+    if (!projectDialog.open) return;
+    $("repoPath").value=directory;
+    await manageProject("detect");
+  } catch {
+    openProject();
+    $("projectError").textContent="无法打开文件夹选择器，请粘贴本地仓库路径。";
+    $("projectError").hidden=false;
+  } finally { button.disabled=false }
+}
+$("addProject").onclick=openProject;
+$("firstProject").onclick=$("browseProject").onclick=pickProject;
 $("cancelProject").onclick=$("closeProject").onclick=()=>projectDialog.close();
 projectDialog.oncancel=event=>{if ($("saveProject").disabled) event.preventDefault()};
 
@@ -1224,7 +1289,7 @@ form.onsubmit=async event=>{
 };
 document.querySelectorAll("[data-icon]").forEach(el=>el.insertAdjacentHTML("afterbegin",icon(el.dataset.icon)));
 nav.forEach(btn=>btn.onclick=()=>navigate(btn.dataset.view));
-$("theme").onclick=()=>theme(localStorage.theme!=="light");
+$("theme").onclick=$("welcomeTheme").onclick=()=>theme(localStorage.theme!=="light");
 async function copyExport(path,label) {
   const project=model?.projectId;
   try {
@@ -1238,7 +1303,7 @@ $("weekly").onclick=()=>copyExport("export-weekly","本周进度");
 $("refresh").onclick=()=>refresh();
 $("auto").onchange=setAuto;
 $("hide").onchange=$("search").oninput=()=>{selected=null;render()};
-theme(localStorage.theme==="light");
+theme(localStorage.theme!=="dark");
 $("auto").checked=localStorage.autoRefresh==="true";
 setAuto();
 poll();

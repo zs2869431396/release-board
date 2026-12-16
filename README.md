@@ -2,17 +2,19 @@
 
 **把需求、AI 会话、Git 分支和待发布的改动放在一起。** Release Board 是一款本地运行的桌面伴侣，也提供通用的 stdio MCP 服务。你可以在编辑器里交接一项工作，回到看板查看它在哪条分支、是否已进测试，还有什么需要在上线前确认。
 
-适合同时维护多个仓库、分支和工作树的个人开发者。界面为中文，支持深浅色主题。应用和测试均使用 Python 标准库及原生 HTML、CSS、JavaScript，无需安装 Python 依赖或构建前端。
+适合同时维护多个仓库、分支和工作树的个人开发者。界面为中文，首次打开使用浅色主题，可切换深浅色并记住选择。Windows 桌面版使用 Electron，后端使用 Python 标准库，界面使用原生 HTML、CSS 和 JavaScript。
 
 ## 快速开始
 
 ### Windows 图形安装（推荐）
 
-1. 双击 **`Release-Board-Setup.exe`**，按中文向导安装。默认目录为 `%LOCALAPPDATA%\Release-Board`，只为当前用户安装，内置官方 Python 3.12.10 运行环境（Windows x64），无需管理员权限或系统 Python。
+1. 双击 **`Release-Board-Setup.exe`**，按中文向导为当前用户安装。使用默认位置或选择专用空目录。安装包内置 Electron 43.2.0 和官方 Python 3.12.10（Windows x64），无需系统 Python。
 2. 保持勾选 **立即打开 Release Board** 并点 **完成**。以后可从桌面或开始菜单打开。
-3. 已有同步记录时，从原电脑的 **云同步设置** 复制换机连接码，在新电脑粘贴，点 **一键连上并导入**。也可以直接点 **添加第一个本地项目**。只有扫描本地仓库时才需要 Git。
+3. 已有同步记录时，从原电脑的 **云同步设置** 复制换机连接码，在新电脑粘贴，点 **一键连上并导入云端项目**。也可以直接点 **选择本地项目文件夹…**。只有扫描本地仓库时才需要 Git。
 
-升级时先保存工作并备份数据，退出相关 AI 客户端，再将新版安装到原目录。向导会关闭该目录的看板服务。可从 Windows「设置 → 应用」或开始菜单卸载。升级和卸载均保留安装目录中的 `config.json`、`data\` 和 `edge-profile\`，其中可能包含访问令牌和登录信息，请妥善保管。
+点击关闭按钮后，窗口会隐藏到系统托盘，后台同步继续运行。单击托盘图标或再次启动应用可恢复窗口。要彻底退出，请右键托盘图标并选择 **退出**。升级或卸载前请先备份数据、退出看板及相关 AI 客户端。可从 Windows「设置 → 应用」卸载。
+
+桌面版默认把 `config.json`、`data\` 和 `window-state.json` 保存在 `%APPDATA%\Release Board`，常规卸载会保留这些数据。升级自 1.1.0 时请勿将新版装进旧版目录。首次启动若新目录中没有配置，应用会从 `%LOCALAPPDATA%\Release-Board` 复制已有配置和项目数据，保留原件及目标目录已有文件。自定义旧版目录需手动迁移。迁移后请重新复制 AI 接入指令，更新 MCP 路径。
 
 ### Windows ZIP 安装（可选）
 
@@ -36,9 +38,19 @@ Windows 上，启动脚本会查找 Python，启动或复用本机服务，并�
 
 在 macOS、Linux 或 Windows 终端中，可直接运行 `python server.py`，然后打开 [本机看板](http://127.0.0.1:18420/)。系统使用 `python3` 时，相应替换命令中的 `python`。在终端按 Ctrl+C 结束前台服务。
 
+### 指定本机数据目录与端口
+
+直接启动 Python 服务时，可用 `RELEASE_BOARD_DATA_DIR` 指定可写的私有目录，用于保存 `config.json`、`data/` 和锁文件。首次写入时自动创建目录。未设置或留空时沿用脚本所在目录。静态资源、脚本和内置解释器始终从安装位置加载。更改目录不会自动迁移已有数据。
+
+Electron 也优先使用 `RELEASE_BOARD_DATA_DIR`，指定后跳过旧版迁移。未指定时，源码模式使用仓库根目录，安装版使用上述用户数据目录。桌面版会启动并管理自己的回环服务。若配置端口被占用，本次启动改用空闲端口，保留原配置。
+
+`board_cli.py` 和 `mcp_server.py` 也读取该环境变量。显式传入 `--data-dir "<数据目录>"` 时优先使用命令行参数。看板复制的 AI 接入指令会自动带上独立的数据目录，手动配置时需将 `"--data-dir"` 和目录绝对路径作为两个参数追加到脚本路径之后。
+
+`RELEASE_BOARD_PORT` 可在启动 `server.py` 时临时覆盖配置端口，取值为 1 到 65535 的整数。服务仍只监听 `127.0.0.1`，绑定成功后向标准输出写入一行含 `ready`、`host`、`port` 的 JSON。端口覆盖不会写回配置。
+
 ### 添加第一个项目
 
-1. 点 **添加第一个本地项目** 或项目列表旁的 **＋**，粘贴一个可信的本地 Git 工作区路径，点 **自动探测**。可以使用包含空格的路径和仓库子目录。
+1. 点 **选择本地项目文件夹…** 或项目列表旁的 **＋**。支持原生文件夹选择的桌面窗口会在选定后自动探测，也可在添加项目时点 **浏览文件夹…**。浏览器中请粘贴可信的本地 Git 工作区路径，点 **自动探测**。可以使用包含空格的路径和仓库子目录。
 2. 确认项目名称、测试分支、主分支和 Git 提交署名。使用单一主干时，两个分支可以相同。想跟踪测试与正式版本的差异时，选两个不同的分支。
 3. 保存后，首个项目自动成为默认项目。点 **记一条需求**，写下验收条件，在详情中关联分支或会话。
 
@@ -58,6 +70,7 @@ python board_cli.py --project demo-app req-list
 
 | 想了解什么 | 在哪里看 |
 | --- | --- |
+| 各阶段有多少需求 | 一屏总览顶部按未开工、开发中、已给测试、已上线分别计数。点击任一卡片即可查看该阶段的需求清单。 |
 | 上一次开发到哪里了 | 需求详情保留验收点、当前分支和历史参与会话，可复制开工指令交给下一个智能体。 |
 | 哪些分支还没进测试 | 按提交署名区分自己和同事的分支。同一提交的本地、远端别名合并显示，可手动标注、暂缓或归档。 |
 | 这次准备上线什么 | 纯 Git 项目比较 `mainBranch..qaBranch`。能识别的合并请求按 PR 聚合，其他提交逐条展示。备注以 `⚠`、`注意` 或 `上线前` 开头时会突出显示。 |
@@ -157,7 +170,7 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 ### 连接多台电脑与手机
 
 1. 在第一台电脑点 **云同步**，打开 **启用云端跨电脑同步**，填写设备名、服务器的 HTTPS 地址和访问令牌。点 **测试连接**，按项目选择允许上传的内容，然后点 **保存设置** 和 **立即同步**。新添加的本地项目默认关闭同步。
-2. 在原电脑的 **云同步设置** 点 **复制换机连接码**。在新电脑的欢迎页粘贴，确认预填的电脑名，点 **一键连上并导入**。已有项目时可在 **云同步设置** 展开 **或粘贴连接码一键填入**。连接成功后只导入本机缺少的项目，保留原有项目和同步开关。只想导入个别项目时可手动配置并展开 **从云端导入项目**。本地代码仓库需要另行克隆。
+2. 在原电脑的 **云同步设置** 点 **复制换机连接码**。在新电脑的欢迎页粘贴，确认预填的电脑名，点 **一键连上并导入云端项目**。已有项目时可在 **云同步设置** 展开 **或粘贴连接码一键填入**。连接成功后只导入本机缺少的项目，保留原有项目和同步开关。只想导入个别项目时可手动配置并展开 **从云端导入项目**。本地代码仓库需要另行克隆。
 3. 手机浏览器打开同一 HTTPS 地址，输入令牌登录。可切换项目、编辑需求、查看只读快照或复制周报。点右上角菜单可切换视图或退出登录。
 
 **保护换机连接码。** `rb-sync://` 连接码包含服务器地址和完整访问令牌，采用可逆编码，持有者可以读写全部云端项目。只在自己信任的设备间传递，请勿粘贴到 AI 对话中或放进截图。若发生泄露，请更换服务端令牌并重新连接各台电脑。
@@ -211,21 +224,28 @@ python board_cli.py sessions-sync --project demo-app --file sessions.json --devi
 python -m unittest discover -s tests -t . -v
 python -m tests.edge_smoke --screenshots dist/screenshots
 python -m tests.edge_sync --screenshots dist/verify-screenshots
+python -m tests.edge_desktop --screenshots dist/verify-v2-ui
 ```
 
 浏览器测试会创建独立的临时用户目录，检查首次添加项目、会话交接、跨项目编辑、同步设置、云端登录和移动端布局。省略 `--screenshots` 即可跳过截图保存。
 
+本机页面加 `?desktopPreview=1` 可预览桌面标题栏。真实桌面窗口通过 `window.releaseBoardDesktop` 提供 `isElectron`、`minimize()`、`toggleMaximize()`、`close()`、`isMaximized()`、`onMaximizedChanged(callback)`、`pickDirectory(defaultPath)`、`openExternal(url)` 和 `getInfo()`。最大化回调接收布尔值，文件夹选择返回路径，取消时返回空值。外部链接仅允许 HTTP 和 HTTPS。`edge_desktop` 在 Edge 中模拟窗口控件和文件夹选择，验证状态筛选和两种主题下的窗口布局。
+
 ### 构建 Windows 安装包
 
-在 Windows 源码目录运行以下命令生成 `dist/Release-Board-Setup.exe`。脚本会查找 NSIS 3，从 [Python 官方发行页](https://www.python.org/downloads/release/python-31210/) 对应的下载地址获取嵌入包，校验 SHA256 后缓存到 `dist/.cache/`。可传入 `-MakensisPath` 指定编译器，或用 `-PythonEmbedZip` 提供同版本的官方离线包，离线包也会校验。编译前会比对程序和运行环境的文件清单。
+准备 Node.js、npm 和 Git。在 Windows 仓库根目录运行下列命令。构建脚本按 `desktop/package-lock.json` 安装缺少的依赖，使用 electron-builder 和 NSIS 生成 `dist/Release-Board-Setup.exe`。脚本会校验 [Python 官方嵌入包](https://www.python.org/downloads/release/python-31210/) 的 SHA-256，缓存到 `dist/.cache/`，并在打包前后核对后端和运行环境清单。开发时可在 `desktop/` 运行 `npm.cmd ci` 和 `npm.cmd start`。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_setup_exe.ps1
+node --test tests/desktop_settings.test.js
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_electron.ps1
+python -m tests.electron_smoke
 ```
 
-静默测试可用 `Release-Board-Setup.exe /S /NOSHORTCUT /D=<空目录的绝对路径>`，目录参数必须放在最后。该命令跳过桌面和开始菜单快捷方式，不启动看板。运行安装目录中的 `Uninstall.exe /S` 静默卸载。
+在没有安装或运行 Electron 版 Release Board 的测试账户中运行 `tests.electron_smoke`。测试静默安装到临时目录，应用子进程的 PATH 仅包含 Windows 系统目录。测试会占用配置端口、导入本机同步项目、执行 MCP 命令、从已安装的 Electron 窗口截图，最后静默卸载并核对快捷方式和注册信息。截图与尺寸诊断默认写入 `dist/verify-v2-electron/`，可用 `--screenshots` 指定输出目录。
 
-构建完成后，运行 `python -m tests.setup_smoke --test-launcher` 可在临时目录验证安装、连接码导入、MCP、升级、双击入口和卸载。测试把应用子进程的 PATH 限制为 Windows 系统目录，并检查原有快捷方式与注册信息。未安装 Edge 时省略 `--test-launcher`。
+仅在隔离的自动化测试中使用 `RELEASE_BOARD_ALLOW_MULTI=1` 和 `RELEASE_BOARD_CLOSE_QUITS=1`。前者允许多实例，后者使关闭按钮退出应用。设置 `RELEASE_BOARD_CAPTURE_PNG` 后，应用加载页面、保存截图和同名 `.json` 诊断并退出。配合 `RELEASE_BOARD_WINDOW_SIZE=860x560` 可固定窗口尺寸和 1 倍截图缩放。请使用独立的数据目录和示例项目，避免截取私人内容。
+
+旧版浏览器安装包仍由 `scripts/build_setup_exe.ps1` 构建，使用 `python -m tests.setup_smoke --test-launcher` 验证。旧脚本会覆盖同名的安装包，仅在需要旧版时运行。
 
 如需 ZIP 包，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_package.ps1` 生成 `dist/Release-Board-Windows.zip`，可用 `-OutputPath` 指定其他 ZIP 路径。脚本只打包列出的程序文件和安装说明，并复查压缩包清单。
 

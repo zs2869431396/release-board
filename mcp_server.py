@@ -1,10 +1,12 @@
 """Release Board MCP over UTF-8 stdio. stdout is exclusively for JSON-RPC frames."""
+import argparse
 import json
 import sys
+from pathlib import Path
 
 from scanner import ScanError
 from state_store import (Board, Busy, Locked, PRIORITY, REQ_FIELDS, REQ_STATUS, STATUS,
-                         branch_key, find_requirement, safe, view)
+                         branch_key, default_data_root, find_requirement, safe, view)
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
@@ -69,7 +71,7 @@ def context(model):
     return result
 
 
-def call_tool(name, arguments):
+def call_tool(name, arguments, *, root=None):
     schema = SCHEMAS[name]
     args = arguments.copy()
     if not args.keys() >= set(schema["required"]) or args.keys() - schema["properties"].keys():
@@ -78,7 +80,7 @@ def call_tool(name, arguments):
         spec = schema["properties"][key]
         if type(value) is not {"string": str, "boolean": bool, "array": list}[spec["type"]]:
             raise ValueError(f"{key} 参数类型无效。")
-    board = Board(project=args.pop("project", None), repo_path=args.pop("repoPath", None))
+    board = Board(root, project=args.pop("project", None), repo_path=args.pop("repoPath", None))
     if name == "board_context":
         return context(view(board.read()))
     result = mutate(board, name, args)
@@ -124,7 +126,7 @@ def error(request_id, code, message):
     return dict(jsonrpc="2.0", id=request_id, error=dict(code=code, message=message))
 
 
-def dispatch(request):
+def dispatch(request, *, root=None):
     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
             or not isinstance(request.get("method"), str)
             or ("id" in request and type(request["id"]) not in (int, str))):
@@ -149,7 +151,7 @@ def dispatch(request):
         if not isinstance(name, str) or name not in SCHEMAS or not isinstance(arguments, dict):
             return error(request_id, -32602, "Unknown tool or invalid arguments")
         try:
-            data = scrub(call_tool(name, arguments))
+            data = scrub(call_tool(name, arguments, root=root))
             result = dict(content=[dict(type="text", text=json.dumps(data, ensure_ascii=False))],
                           structuredContent=data, isError=False)
         except (Busy, Locked, ScanError, ValueError, OSError) as exc:
@@ -182,7 +184,11 @@ def read_frame(stream, first):
     return payload, True
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Release Board MCP")
+    parser.add_argument("--data-dir", type=Path, help="指定看板配置与项目数据目录")
+    directory = parser.parse_args(argv).data_dir
+    root = directory.expanduser().resolve() if directory else default_data_root()
     source, target = sys.stdin.buffer, sys.stdout.buffer
     while first := source.readline():
         if not first.strip():
@@ -199,7 +205,7 @@ def main():
             response = error(None, -32700, "Parse error")
         else:
             try:
-                response = dispatch(request)
+                response = dispatch(request, root=root)
             except Exception as exc:
                 # Isolate unexpected tool failures without logging user data or secrets.
                 print("MCP request failed:", type(exc).__name__, file=sys.stderr)

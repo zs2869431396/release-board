@@ -13,3 +13,6 @@ __pycache__/
 *.tmp
 /state.json
 .release-test-*/
+desktop/node_modules/
+desktop/dist/
+desktop/.stage/
