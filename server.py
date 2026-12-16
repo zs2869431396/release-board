@@ -1,0 +1,162 @@
+"""A single-origin desktop UI. No file browsing, CORS or arbitrary Git operations."""
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from scanner import ScanError, detect_project
+from state_store import (Board, Busy, Locked, ROOT, add_project, empty_state, load_config, project_list, remove_project,
+                         render, render_requirements, render_weekly_report, safe, view)
+
+STATIC = {
+    "/": ("static/index.html", "text/html; charset=utf-8"),
+    "/board.css": ("static/board.css", "text/css; charset=utf-8"),
+    "/board.js": ("static/board.js", "text/javascript; charset=utf-8"),
+    "/favicon.ico": ("assets/app.ico", "image/x-icon"),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        if sys.stderr is not None:
+            super().log_message(fmt, *args)
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+    def reply(self, data, status=200, content_type="application/json; charset=utf-8"):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
+                         "object-src 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_request(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        if (self.headers.get_all("Host") != [host] or self.headers.get_all("Origin", []) not in ([], ["http://" + host])
+                or self.headers.get_all("Sec-Fetch-Site", []) not in ([], ["same-origin"], ["none"])):
+            return self.reply({"error": "仅允许本机同源访问。"}, 403)
+        url = urlsplit(self.path)
+        route = url.path
+        if self.command == "GET" and route in STATIC:
+            filename, content_type = STATIC[route]
+            return self.reply((ROOT / filename).read_bytes(), content_type=content_type)
+        root = self.server.root
+        settings = self.server.settings
+        if settings is None or (root / "config.json").is_file():
+            settings = load_config(root)
+        query = parse_qs(url.query, keep_blank_values=True)
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError("查询参数不能重复。")
+        project = query.get("project", [None])[0]
+        if self.command == "GET":
+            if route == "/api/health":
+                tokens = {p["id"]: Board(root, settings, project=p["id"]).read()["versionToken"]
+                          for p in settings["projects"]}
+                default = settings["defaultProjectId"]
+                return self.reply(dict(ok=True, pid=os.getpid(), port=self.server.server_port,
+                                       defaultProjectId=default, projectTokens=tokens, versionToken=tokens.get(default, "0")))
+            if route == "/api/projects":
+                return self.reply(project_list(settings))
+            if route == "/api/state":
+                if not settings["projects"] and project is None:
+                    return self.reply(dict(view(empty_state()), empty=True, projectId=None, projectName=None,
+                                           azureEnabled=False, staleDays=settings["staleDays"]))
+                return self.reply(view(Board(root, settings, project=project).read()))
+            exports = {"/api/export-summary": render, "/api/export-requirements": render_requirements,
+                       "/api/export-weekly": render_weekly_report}
+            if route in exports:
+                board = Board(root, settings, project=project)
+                options = {"days": int(query.get("days", ["7"])[0])} if route == "/api/export-weekly" else {}
+                text = exports[route](view(board.read()), **options)
+                return self.reply(text.encode("utf-8"), content_type="text/plain; charset=utf-8")
+        else:
+            if self.headers.get_content_type() != "application/json":
+                return self.reply({"error": "需要 JSON 请求。"}, 415)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                return self.reply({"error": "请求长度无效。"}, 413)
+            body = json.loads(self.rfile.read(size).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("请求必须是 JSON 对象。")
+            if route == "/api/projects/detect":
+                if body.keys() != {"repoPath"}:
+                    raise ValueError("请提供仓库路径。")
+                return self.reply(detect_project(body["repoPath"]))
+            if route == "/api/projects/add":
+                return self.reply(add_project(root, body))
+            if route == "/api/projects/delete":
+                if body.keys() not in ({"id"}, {"project"}):
+                    raise ValueError("请提供要移除的项目 ID。")
+                return self.reply(remove_project(root, body.get("id", body.get("project"))))
+            if "project" in body:
+                selected = body.pop("project")
+                if not isinstance(selected, str) or (project is not None and project != selected):
+                    raise ValueError("项目选择无效或不一致。")
+                project = selected
+            board = Board(root, settings, project=project)
+            if route == "/api/sessions/sync":
+                if body.keys() != {"sessions"}:
+                    raise ValueError("请提供 sessions 数组。")
+                return self.reply(board.sync_sessions(body["sessions"]))
+            if route == "/api/refresh":
+                if body.keys() - {"fetch", "azure"} or any(type(v) is not bool for v in body.values()):
+                    raise ValueError("fetch 和 azure 必须为布尔值。")
+                return self.reply(board.sync(fetch=body.get("fetch", True), include_azure=body.get("azure", True)))
+            if route in ("/api/branches/annotate", "/api/prod/annotate"):
+                group = "branches" if route == "/api/branches/annotate" else "prodItems"
+                return self.reply(board.annotate(group, body.pop("key", None), body, by="user", existing=True))
+            if route == "/api/requirements/create":
+                return self.reply(board.create_requirement(body, by="user"))
+            if route == "/api/requirements/update":
+                return self.reply(board.update_requirement(body.pop("id", None), body, by="user"))
+            if route == "/api/requirements/delete":
+                if body.keys() != {"id"}:
+                    raise ValueError("删除需求时只需提供需求编号。")
+                return self.reply(board.delete_requirement(body["id"]))
+        return self.reply({"error": "未找到请求的资源。"}, 404)
+
+    def do_GET(self):
+        try:
+            self.handle_request()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except (Busy, Locked) as exc:
+            self.reply({"error": str(exc)}, 409)
+        except ScanError as exc:
+            self.reply({"error": safe(str(exc))}, 503)
+        except (ValueError, UnicodeError) as exc:
+            self.reply({"error": safe(str(exc))}, 400)
+        except OSError as exc:
+            self.reply({"error": exc.args[0] if len(exc.args) == 1 else "本机文件读写失败。"}, 500)
+
+    do_POST = do_GET
+
+
+def create_server(board=None, port=None, *, root=None):
+    root = board.root if board else Path(root or ROOT).resolve()
+    settings = board.settings if board else load_config(root)
+    port = settings["port"] if port is None else port
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.root = root
+    # Only an explicitly injected in-memory board needs a fallback configuration.
+    server.settings = settings if board and not (root / "config.json").is_file() else None
+    return server
+
+
+if __name__ == "__main__":
+    with create_server() as server:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.server_close()

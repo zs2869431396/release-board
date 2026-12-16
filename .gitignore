@@ -1,0 +1,10 @@
+config.json
+data/
+edge-profile/
+__pycache__/
+*.pyc
+*.lock
+*.log
+*.tmp
+/state.json
+.release-test-*/

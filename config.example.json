@@ -1,0 +1,35 @@
+{
+  "port": 18420,
+  "staleDays": 7,
+  "defaultProjectId": "demo-app",
+  "projects": [
+    {
+      "id": "demo-app",
+      "name": "Demo App",
+      "repoPath": "C:\\path\\to\\your-repo",
+      "qaBranch": "origin/develop",
+      "mainBranch": "origin/main",
+      "ownerAuthors": ["Alice"],
+      "alwaysMineBranches": [],
+      "cutoffDate": null,
+      "obsidianMemoPath": null,
+      "obsidianRequirementsPath": null,
+      "azure": null
+    },
+    {
+      "id": "demo-service",
+      "name": "Demo Service",
+      "repoPath": "C:\\path\\to\\another-repo",
+      "qaBranch": "origin/qa",
+      "mainBranch": "origin/main",
+      "ownerAuthors": ["Bob"],
+      "azure": {
+        "qa": { "resourceGroup": "rg-example-qa", "name": "vm-example-qa" },
+        "prod": { "resourceGroup": "rg-example-prod", "name": "vm-example-prod" },
+        "previewGroups": ["rg-example-preview"],
+        "previewPrefix": "vm-example-preview-",
+        "timeoutSeconds": 16
+      }
+    }
+  ]
+}

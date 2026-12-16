@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Release Board · 发布看板</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/board.css">
+  <script src="/board.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span data-icon="branch"></span>发布看板</div>
+    <div class="projectBar">
+      <select id="projectSelect" aria-label="切换项目" disabled></select>
+      <button id="addProject" aria-label="添加项目" title="添加或移除项目" data-icon="plus" disabled></button>
+    </div>
+    <div class="environments" id="environments" aria-label="环境状态"></div>
+    <nav aria-label="看板导航">
+      <button data-view="overview" data-icon="grid" aria-current="page">一屏总览</button>
+      <button data-view="requirements" data-icon="tasks">需求清单<span></span></button>
+      <button data-view="mine" data-icon="inbox">待进测试<span></span></button>
+      <button data-view="prod" data-icon="send">待发正式<span></span></button>
+      <button data-view="preview" data-icon="screen" hidden>预览测试机<span></span></button>
+      <button data-view="team" data-icon="users">同事开发中<span></span></button>
+    </nav>
+    <div class="foot">
+      <details id="warnings" hidden>
+        <summary><span data-icon="alert"></span><span id="warningCount"></span><span data-icon="right"></span></summary>
+        <p id="issues"></p>
+      </details>
+      <button id="refresh" class="outlined" data-icon="refresh">刷新状态</button>
+      <div id="stamp">正在读取…</div>
+      <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
+      <button id="theme"></button>
+    </div>
+  </aside>
+  <main>
+    <section id="onboarding" aria-labelledby="welcome" hidden>
+      <div class="welcomePanel">
+        <img src="/favicon.ico" width="58" height="58" alt="">
+        <h1 id="welcome">欢迎使用 Release Board</h1>
+        <p>添加你的第一个本地 Git 仓库</p>
+        <button class="solid" id="firstProject" data-icon="plus">添加项目</button>
+        <small>自动识别分支和提交人，配置与记录保存在本机。</small>
+      </div>
+    </section>
+    <header>
+      <h1 id="heading">一屏总览</h1>
+      <div id="tools">
+        <label id="filter" hidden><input type="checkbox" id="hide" checked>隐藏已放弃</label>
+        <label id="searchBox" data-icon="search" hidden><input type="search" id="search" placeholder="搜索功能或备注" aria-label="搜索功能或备注"></label>
+        <button class="outlined" id="weekly" data-icon="calendar" title="复制近 7 天的进度" hidden>本周进度</button>
+        <button class="outlined" id="copy" data-icon="copy"><span>复制摘要</span></button>
+        <button class="solid" id="addReq" hidden>＋ 记一条需求</button>
+      </div>
+    </header>
+    <div id="content" tabindex="-1"></div>
+  </main>
+  <div id="shade" hidden></div>
+  <aside id="drawer" aria-label="条目详情" hidden>
+    <div class="drawerTop"><strong id="context"></strong><button id="close" aria-label="关闭详情" data-icon="close"></button></div>
+    <div id="detail"></div>
+  </aside>
+  <dialog id="projectDialog" aria-labelledby="projectHeading">
+    <form id="projectForm" autocomplete="off">
+      <div class="dialogTop">
+        <h2 id="projectHeading">添加项目</h2>
+        <button type="button" aria-label="关闭" data-icon="close" id="closeProject"></button>
+      </div>
+      <div>
+        <label class="label" for="repoPath">本机项目文件夹</label>
+        <div class="pathRow">
+          <input id="repoPath" name="repoPath" placeholder="粘贴文件夹路径" required autofocus>
+          <button type="button" class="outlined" id="detectProject">自动探测</button>
+        </div>
+      </div>
+      <label><span class="label">项目名称</span><input name="name" required placeholder="在看板中显示的名称"></label>
+      <label id="projectAlias" hidden><span class="label">新项目代号</span>
+        <input name="id" pattern="[a-z0-9\-]+" placeholder="小写英文字母、数字或短横线">
+      </label>
+      <div class="pair">
+        <label><span class="label">测试分支</span><input name="qaBranch" required></label>
+        <label><span class="label">主分支</span><input name="mainBranch" required></label>
+      </div>
+      <label><span class="label">我的提交署名</span><input name="ownerAuthors" placeholder="多个署名用逗号分隔，选填"></label>
+      <p id="projectError" role="alert" hidden></p>
+      <div class="dialogActions">
+        <button type="button" id="deleteProject" hidden>移除当前项目</button>
+        <button type="button" id="cancelProject">取消</button>
+        <button type="submit" class="solid" id="saveProject">添加项目</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="newReq" aria-labelledby="newReqHeading">
+    <form id="reqForm" autocomplete="off">
+      <div class="dialogTop">
+        <h2 id="newReqHeading">记一条需求</h2>
+        <button type="button" aria-label="关闭" data-icon="close" id="cancelReq"></button>
+      </div>
+      <label><span class="label">需求标题</span>
+        <input name="title" maxlength="200" required placeholder="一句话说清要做什么" autofocus>
+      </label>
+      <div class="pair">
+        <label><span class="label">谁提的</span><input name="requester" maxlength="100" placeholder="选填"></label>
+        <label><span class="label">优先级</span><select name="priority">
+          <option value="normal">普通</option><option value="high">紧急</option><option value="low">低</option>
+        </select></label>
+      </div>
+      <div class="pills" id="requesterPills">
+        <button type="button">老板</button><button type="button">同事</button>
+        <button type="button">客户</button><button type="button">自己</button>
+      </div>
+      <label><span class="label">需求说明与验收点</span>
+        <textarea name="description" maxlength="4000" rows="4" placeholder="要解决什么问题？怎样算完成？"></textarea>
+      </label>
+      <div><div class="label">当前状态</div><div class="seg">
+        <label><input type="radio" name="status" value="todo" checked>未开工</label>
+        <label><input type="radio" name="status" value="doing">开发中</label>
+      </div></div>
+      <p id="reqError" role="alert" hidden></p>
+      <div class="dialogActions">
+        <span>Ctrl + Enter 保存</span>
+        <button type="button" id="dismissReq">取消</button>
+        <button type="submit" class="solid" id="saveReq">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
