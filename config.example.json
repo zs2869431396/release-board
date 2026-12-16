@@ -1,10 +1,19 @@
 {
   "port": 18420,
   "staleDays": 7,
+  "sync": {
+    "enabled": false,
+    "serverUrl": "",
+    "token": "",
+    "deviceId": "",
+    "deviceName": "",
+    "timeoutSeconds": 10
+  },
   "defaultProjectId": "demo-app",
   "projects": [
     {
       "id": "demo-app",
+      "syncEnabled": false,
       "name": "Demo App",
       "repoPath": "C:\\path\\to\\your-repo",
       "qaBranch": "origin/develop",
@@ -18,6 +27,7 @@
     },
     {
       "id": "demo-service",
+      "syncEnabled": false,
       "name": "Demo Service",
       "repoPath": "C:\\path\\to\\another-repo",
       "qaBranch": "origin/qa",

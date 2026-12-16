@@ -6,7 +6,17 @@
 
 ## 快速开始
 
-准备 Python 3.12 和 Git，将两者加入 PATH。将仓库地址替换为当前页面的克隆地址，选择一个自己有写入权限的目录。
+### Windows 一键安装
+
+完整解压 `Release-Board-Windows.zip`，双击 `install.cmd`。按回车可安装到 `%USERPROFILE%\Release-Board`。安装程序会检查 Python 3.12 或更高版本，缺少时可选择通过 winget 安装。扫描本地仓库还需 Git。安装后可从桌面或开始菜单打开看板，安装窗口会列出本机的 MCP 命令。
+
+升级前请关闭看板服务并备份数据，再将新版安装到原位置。已有项目、`data/` 和 `edge-profile/` 会保留。未填写的同步设置保持原值。安装和启动时会优先查找安装目录的 `runtime\python`，发布包不含解释器。
+
+传入参数时安装程序不再提问。`-InstallDir` 指定目录，`-DeviceName` 设置设备名，`-SyncUrl` 和 `-SyncToken` 配置并启用云同步，`-AutoImport` 仅导入本机缺少的项目。`-NoShortcut` 跳过快捷方式，`-NoLaunch` 跳过启动，`-Force` 允许在其他目录替换同名程序文件。命令行参数可能被系统记录，建议通过交互提示或看板填写令牌。
+
+### 从源码启动
+
+准备 Python 3.12 或更高版本和 Git，将两者加入 PATH。将仓库地址替换为当前页面的克隆地址，选择一个自己有写入权限的目录。
 
 ```powershell
 git clone <repository-url> Release-Board
@@ -108,7 +118,7 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 | `board_context` | 查看进行中的需求、分支、待发布条目、提醒与近期会话 |
 | `board_req_upsert` | 按标题创建需求，或凭需求 ID 更新进度和交接信息 |
 | `board_branch_upsert` | 记录分支摘要、状态和备注 |
-| `board_sessions_sync` | 合并客户端主动提供的会话元数据，最近列表保留 40 条 |
+| `board_sessions_sync` | 合并客户端主动提供的会话元数据，本地保留 40 条，跨设备列表最多 80 条 |
 | `board_sync` | 刷新 Git 和可选的 Azure 数据，并更新已配置的 Markdown 文件 |
 
 ## 配置与工作原理
@@ -122,11 +132,50 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 
 `server.py` 只监听 IPv4 回环地址并校验请求来源。浏览器、`board_cli.py` 和 `mcp_server.py` 通过 `state_store.py` 共享同一份配置和项目快照。每个项目使用独立的目录、文件锁和原子替换写入。`scanner.py` 调用本地 Git 和可选的 Azure CLI。浏览器会定期检查数据版本，可按需启用自动同步。
 
+## 可选的自托管同步
+
+默认关闭。每个服务器使用一个共享令牌，持有者可以查看和编辑服务器上的全部项目。请先备份已有数据，仅在自己的可信设备间使用。服务端只需要 Python 3.12 标准库，无需检出项目仓库或安装 Git。
+
+### 启动服务器
+
+在安全的环境中设置 `SYNC_TOKEN`，使用随机生成的长令牌，长度至少 16 个字符。请从密钥管理工具注入环境变量，避免将令牌放进命令历史、示例或镜像。
+
+- 直接运行 `python sync_server.py`。`HOST` 默认为 `127.0.0.1`，`PORT` 默认为 `18421`，`DATA_DIR` 默认为 `./cloud-data`。请将数据目录放在私有的持久存储中，定期备份。
+- 容器方式在仓库根目录运行 `docker compose -f deploy/docker-compose.example.yml up -d --build`。示例只发布到宿主机回环地址，并使用命名卷保存数据。
+- 跨设备访问时在服务前配置 HTTPS 反向代理，保留原始 `Host`，由代理覆盖 `X-Forwarded-Proto` 为 `https`，并设置 `COOKIE_SECURE=1`。只允许可信代理直连服务进程。`GET /healthz` 用于检查进程是否可用。设备接口还会验证 Bearer 令牌。
+
+### 连接多台电脑与手机
+
+1. 在第一台电脑点 **云同步**，打开 **启用云端跨电脑同步**，填写设备名、服务器的 HTTPS 地址和访问令牌。点 **测试连接**，按项目选择允许上传的内容，然后点 **保存设置** 和 **立即同步**。新添加的本地项目默认关闭同步。
+2. 在另一台电脑使用不同的设备名和同一套连接信息。可在安装时导入，或在看板 **云同步设置** 中展开 **从云端导入项目**。没有本地仓库也能管理需求、查看会话和各设备分支快照、导出周报。已有仓库的电脑应使用相同项目 ID 并单独开启同步。
+3. 手机浏览器打开同一 HTTPS 地址，输入令牌登录。可切换项目、编辑需求、查看只读快照或复制周报。点右上角菜单可切换视图或退出登录。
+
+### 手动配置与命令行
+
+1. 参考 [示例配置](config.example.json) 补充本机私有配置中的 `sync`。设置 `serverUrl`、`token` 和 `enabled: true`，仅为需要共享的项目设置 `syncEnabled: true`。各设备以同一项目 ID 关联。`timeoutSeconds` 默认为 10。
+2. 每台设备首次配置时将 `deviceId` 留空，保存同步设置或首次同步时会生成并保存独立标识。`deviceName` 默认使用主机名，可指定便于识别的别名。换机时不要复制另一台仍在使用的设备标识。
+3. 使用以下命令核对远端项目和同步结果。桌面端在本地编辑、会话导入和刷新后后台同步。MCP 写入和刷新后也会短时尝试。断网时可继续在本机工作，恢复连接后再次同步。
+
+```powershell
+python board_cli.py sync-remote-projects
+python board_cli.py sync-cloud --project demo-app
+python board_cli.py sync-cloud --all
+python board_cli.py sessions-sync --project demo-app --file sessions.json --device-name laptop --environment-id dev
+```
+
+桌面服务提供同源 JSON 接口。`GET /api/sync/config` 返回脱敏设置和各项目状态。`POST /api/sync/config` 可同时提交 `{"sync":{"enabled":true},"projects":{"demo-app":true}}`，省略或留空令牌会保留原值。`POST /api/sync/test` 可用空对象验证已保存的连接。`POST /api/sync/now` 接受 `{"project":"demo-app"}` 或 `{"all":true}`。在新设备上使用 `GET /api/sync/remote-projects` 发现项目，再向 `POST /api/sync/import` 提交 `{"projectId":"demo-app"}`。导入项目的 `repoPath` 为空，可以查看和编辑需求、查看会话与设备快照，刷新时跳过本地 Git。
+
+### 数据范围与合并规则
+
+- 同步内容包括项目名称和基准分支、需求及其会话历史、分支标注、近期会话和各设备的轻量快照。快照包括分支名、提交摘要、版本标识、待发布项和环境状态。仓库路径、文档路径、云资源配置、完整提交列表和源码留在设备上。未推送分支仅共享摘要，仍需自行备份代码。
+- 需求按编号、分支按规范化名称合并。不同字段分别比较更新时间，手动锁定字段受保护。请保持各设备时钟准确。同一编号代表同一需求，切换设备新建需求前请先同步，以免离线独立建单分配相同编号。删除记录会阻止旧副本重新出现。
+- 关闭任一同步开关会停止该项目后续同步，已经上传的记录仍保留在服务器。私有配置中的令牌和两端的快照均以明文保存在磁盘上。同步前请检查内容，自动脱敏无法识别所有敏感信息。
+
 ## 隐私与换机
 
 **公开源码时只提交经过检查的源文件。** `.gitignore` 排除了 `config.json`、`data/`、`edge-profile/`、旧版根目录 `state.json`、缓存、锁和临时文件。忽略规则无法清除已经提交的历史，也不会加密磁盘内容。发布前请检查 `git status --short` 和 `git diff --cached`，避免直接分享整个工作目录。
 
-- 项目路径、分支、作者、提交标题、需求内容和会话标识都可能包含私密信息。请勿把密码、访问令牌或签名链接写入看板。配置文件中无需填写云凭据。
+- 项目路径、分支、作者、提交标题、需求内容和会话标识都可能包含私密信息。请勿把密码、访问令牌或签名链接写入看板内容。仅使用本机看板时无需配置同步令牌。
 - 刷新默认可以执行 `git fetch --all --prune`，并查询已启用的 Azure 服务。只读本地 Git 引用时，使用 `sync --no-fetch --no-azure`，或向 `board_sync` 传入 `{"fetch":false,"includeAzure":false}`。
 - 仅授权可信的本机程序和 MCP 客户端。工具结果会提供给调用方，可能进入其模型上下文。分享剪贴板内容、报告或截图前先检查隐私信息。
 
@@ -146,9 +195,12 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 
 ```powershell
 python -m unittest discover -s tests -t . -v
-python -m tests.edge_smoke --screenshots data/screenshots
+python -m tests.edge_smoke --screenshots dist/screenshots
+python -m tests.edge_sync --screenshots dist/verify-screenshots
 ```
 
-浏览器测试会创建独立的临时用户目录，依次检查首次添加项目、演示看板、会话交接和跨项目编辑。省略 `--screenshots` 即可跳过截图保存。
+浏览器测试会创建独立的临时用户目录，检查首次添加项目、会话交接、跨项目编辑、同步设置、云端登录和移动端布局。省略 `--screenshots` 即可跳过截图保存。
+
+在 Windows 源码目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_package.ps1` 生成 `dist/Release-Board-Windows.zip`，可用 `-OutputPath` 指定其他 ZIP 路径。脚本只打包列出的程序文件和安装说明，并复查压缩包清单。
 
 [MIT License](LICENSE) · Copyright 2026 Release Board contributors

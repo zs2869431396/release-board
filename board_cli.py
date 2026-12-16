@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from scanner import ScanError
-from state_store import (Board, Busy, Locked, NO_PROJECTS, PRIORITY, REQ_FIELDS, REQ_STATUS, ROOT, STATUS,
+from state_store import (Board, Busy, Locked, NO_PROJECTS, PRIORITY, REQ_FIELDS, REQ_STATUS, ROOT, STATUS, SYNC_DEFAULTS,
                          add_project, find_requirement, load_config, project_list, remove_project,
                          render, render_weekly_report, safe, view)
 
@@ -16,6 +16,9 @@ def parser():
     sync = commands.add_parser("sync", help="更新 Git 与 Azure 快照")
     sync.add_argument("--no-fetch", action="store_true", help="只读取已有 Git 引用")
     sync.add_argument("--no-azure", action="store_true", help="使用 Azure 缓存")
+    cloud = commands.add_parser("sync-cloud", help="与自托管服务同步已启用的项目")
+    cloud.add_argument("--all", action="store_true", help="同步全部已启用的项目")
+    commands.add_parser("sync-remote-projects", help="查看远端项目")
     commands.add_parser("status", help="只读查看上次快照")
     branch = commands.add_parser("upsert-branch", help="编辑分支标注")
     branch.add_argument("key", metavar="branch")
@@ -49,6 +52,8 @@ def parser():
         command.add_argument("--force", action="store_true", help="明确覆盖已锁字段，保留原锁")
     sessions = commands.add_parser("sessions-sync", help="合并最近会话 JSON 数组，默认从标准输入读取")
     sessions.add_argument("--file", type=Path)
+    sessions.add_argument("--device-name")
+    sessions.add_argument("--environment-id")
     weekly = commands.add_parser("weekly-report", help="导出近期进度周报")
     weekly.add_argument("--days", type=int, default=7)
     for command in (app, *commands.choices.values()):
@@ -61,6 +66,7 @@ def parser():
     register.add_argument("--name")
     register.add_argument("--qa-branch", dest="qaBranch")
     register.add_argument("--main-branch", dest="mainBranch")
+    register.add_argument("--sync-enabled", action="store_true", default=argparse.SUPPRESS)
     commands.add_parser("project-remove", help="移除项目配置并保留历史").add_argument("id")
     for command in commands.choices.values():
         command.add_argument("--json", action="store_true")
@@ -72,6 +78,22 @@ def main(argv=None, board=None):
     try:
         root = board.root if board else ROOT
         project, cwd = getattr(args, "project", None), getattr(args, "cwd", None)
+        if args.action in ("sync-cloud", "sync-remote-projects"):
+            from sync_engine import list_remote_projects, sync_all, sync_project
+
+            settings = board.settings if board else load_config(root)
+            if args.action == "sync-remote-projects":
+                result = list_remote_projects(settings.get("sync", SYNC_DEFAULTS))
+            elif args.all:
+                if project is not None or cwd is not None:
+                    raise ValueError("--all 不能与单个项目选择一起使用。")
+                result = sync_all(root, settings)
+            else:
+                store = board if board and project is None and cwd is None else Board(
+                    root, settings, project=project, repo_path=cwd)
+                result = sync_project(store)
+            print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+            return 0 if result["ok"] else 1
         if args.action in ("projects", "project-add", "project-remove"):
             if project is not None or cwd is not None:
                 raise ValueError("项目管理命令不接受 --project 或 --cwd。")
@@ -88,7 +110,8 @@ def main(argv=None, board=None):
             result = remove_project(root, args.id)
         elif args.action == "sessions-sync":
             data = args.file.read_text(encoding="utf-8-sig") if args.file else sys.stdin.read().lstrip("\ufeff")
-            result = store.sync_sessions(json.loads(data))["recentSessions"]
+            result = store.sync_sessions(json.loads(data), device_name=args.device_name,
+                                         environment_id=args.environment_id)["recentSessions"]
         elif args.action == "weekly-report":
             result = render_weekly_report(view(store.read()), args.days)
         elif args.action == "sync":
@@ -151,12 +174,12 @@ def main(argv=None, board=None):
     elif args.action == "sync":
         mine = result["myUnmergedBranches"]
         active = sum(b["status"] != "archived" for b in mine)
-        count = result["prodRawCount"]
+        count = result.get("prodRawCount")
         pending = f"待上正式 {len(result['prodItems'])} 项（{count} 条提交）" if count is not None else "待上正式差异未知"
-        previews = f" · Preview {len(result['azure']['previews'])} 台" if result["azureEnabled"] else ""
+        previews = f" · Preview {len(result['azure']['previews'])} 台" if result.get("azureEnabled") and "azure" in result else ""
         print(f"我的分支 {active} 条待处理 / 共 {len(mine)} 条 · 团队 {len(result['teamUnmergedBranches'])} 条"
               f" · {pending}{previews}")
-        for warning in result["warnings"]:
+        for warning in result.get("warnings", []):
             print("提醒 · " + safe(warning))
         print("待补摘要 · " + ("、".join(map(safe, result["needsSummary"])) or "无"))
     else:

@@ -16,7 +16,8 @@ SCOPE = {
 FORCE = dict(BOOL, description="Only with explicit user authorization. Preserves user locks.")
 SESSIONS = {"type": "array", "items": {
     "type": "object", "additionalProperties": False,
-    "properties": {k: TEXT for k in ("agent", "sessionTitle", "sessionId", "branch", "status", "updatedAt")},
+    "properties": {k: TEXT for k in ("agent", "sessionTitle", "sessionId", "branch", "status", "updatedAt",
+                                      "deviceName", "environmentId")},
     "anyOf": [{"required": ["sessionId"]}, {"required": ["sessionTitle"]}],
 }}
 
@@ -58,6 +59,13 @@ def context(model):
     result["pendingProd"] = dict(itemCount=len(items), commitCount=model.get("prodRawCount"),
                                  items=items, baseline=model.get("prod"), qa=model.get("qa"))
     result["warnings"] = model.get("warnings", [])
+    result["deviceSnapshots"] = {
+        key: dict(deviceId=key, deviceName=snapshot["deviceName"], syncedAt=snapshot["syncedAt"],
+                  qaHead=snapshot.get("qaHead"), mainHead=snapshot.get("mainHead"),
+                  branches=[row.get("key", row.get("name")) for row in snapshot["branches"]],
+                  pendingProdCount=len(snapshot["pendingProd"]))
+        for key, snapshot in model.get("deviceSnapshots", {}).items()
+    }
     return result
 
 
@@ -73,6 +81,19 @@ def call_tool(name, arguments):
     board = Board(project=args.pop("project", None), repo_path=args.pop("repoPath", None))
     if name == "board_context":
         return context(view(board.read()))
+    result = mutate(board, name, args)
+    if board.sync_enabled:
+        from sync_engine import sync_project
+
+        synced = sync_project(board, timeout=2)
+        if synced["ok"] and name == "board_sync":
+            return context(view(board.read()))
+        if synced["ok"] and name == "board_sessions_sync":
+            result["recentSessions"] = board.read()["recentSessions"]
+    return result
+
+
+def mutate(board, name, args):
     if name == "board_sync":
         return context(board.sync(fetch=args.get("fetch", True), include_azure=args.get("includeAzure", True)))
     if name == "board_sessions_sync":

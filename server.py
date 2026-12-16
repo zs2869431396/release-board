@@ -7,8 +7,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scanner import ScanError, detect_project
-from state_store import (Board, Busy, Locked, ROOT, add_project, empty_state, load_config, project_list, remove_project,
-                         render, render_requirements, render_weekly_report, safe, view)
+from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, empty_state, load_config,
+                         project_list, public_sync, remove_project, render, render_requirements,
+                         render_weekly_report, safe, view)
+from sync_engine import (BackgroundSync, import_remote_project, list_remote_projects, save_sync_config,
+                         sync_all, sync_config, sync_project, test_connection, updated_options)
 
 STATIC = {
     "/": ("static/index.html", "text/html; charset=utf-8"),
@@ -18,7 +21,7 @@ STATIC = {
 }
 
 
-class Handler(BaseHTTPRequestHandler):
+class BaseHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if sys.stderr is not None:
             super().log_message(fmt, *args)
@@ -27,7 +30,7 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, data, status=200, content_type="application/json; charset=utf-8"):
+    def reply(self, data, status=200, content_type="application/json; charset=utf-8", *, cookie=None):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -35,11 +38,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
                          "object-src 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.end_headers()
         self.wfile.write(data)
+
+
+class Handler(BaseHandler):
+    def saved(self, board, model):
+        self.server.cloud.submit(board)
+        self.reply(model)
 
     def handle_request(self):
         host = f"127.0.0.1:{self.server.server_port}"
@@ -60,6 +72,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("查询参数不能重复。")
         project = query.get("project", [None])[0]
         if self.command == "GET":
+            if route == "/api/auth/status":
+                return self.reply(dict(mode="local", authenticated=True))
             if route == "/api/health":
                 tokens = {p["id"]: Board(root, settings, project=p["id"]).read()["versionToken"]
                           for p in settings["projects"]}
@@ -68,11 +82,18 @@ class Handler(BaseHTTPRequestHandler):
                                        defaultProjectId=default, projectTokens=tokens, versionToken=tokens.get(default, "0")))
             if route == "/api/projects":
                 return self.reply(project_list(settings))
+            if route == "/api/config":
+                return self.reply(dict(project_list(settings), sync=public_sync(settings), port=settings["port"]))
+            if route == "/api/sync/config":
+                return self.reply(sync_config(root, settings, project))
+            if route == "/api/sync/remote-projects":
+                return self.reply(list_remote_projects(settings.get("sync", SYNC_DEFAULTS)))
             if route == "/api/state":
                 if not settings["projects"] and project is None:
                     return self.reply(dict(view(empty_state()), empty=True, projectId=None, projectName=None,
+                                           mode="local", sync=public_sync(settings),
                                            azureEnabled=False, staleDays=settings["staleDays"]))
-                return self.reply(view(Board(root, settings, project=project).read()))
+                return self.reply(Board(root, settings, project=project).model())
             exports = {"/api/export-summary": render, "/api/export-requirements": render_requirements,
                        "/api/export-weekly": render_weekly_report}
             if route in exports:
@@ -95,35 +116,56 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(detect_project(body["repoPath"]))
             if route == "/api/projects/add":
                 return self.reply(add_project(root, body))
+            if route == "/api/projects/update":
+                if body.keys() != {"id", "syncEnabled"}:
+                    raise ValueError("请提供项目 ID 和同步开关。")
+                save_sync_config(root, {"projects": [body]})
+                return self.reply(body)
             if route == "/api/projects/delete":
                 if body.keys() not in ({"id"}, {"project"}):
                     raise ValueError("请提供要移除的项目 ID。")
                 return self.reply(remove_project(root, body.get("id", body.get("project"))))
+            if route.startswith("/api/sync/") and "projectId" in body:
+                if "project" in body:
+                    raise ValueError("项目选择不能重复。")
+                body["project"] = body.pop("projectId")
             if "project" in body:
                 selected = body.pop("project")
                 if not isinstance(selected, str) or (project is not None and project != selected):
                     raise ValueError("项目选择无效或不一致。")
                 project = selected
+            if route == "/api/sync/config":
+                return self.reply(save_sync_config(root, body, project))
+            if route == "/api/sync/test":
+                return self.reply(test_connection(updated_options(settings, body.get("sync", body))))
+            if route == "/api/sync/import":
+                return self.reply(import_remote_project(root, body.get("id", project)))
+            if route == "/api/sync/now":
+                if body.keys() - {"all"} or type(body.get("all", False)) is not bool or (body.get("all") and project):
+                    raise ValueError("请选择单个项目或全部项目。")
+                if body.get("all"):
+                    return self.reply(sync_all(root, settings))
+                return self.reply(sync_project(Board(root, settings, project=project)))
             board = Board(root, settings, project=project)
             if route == "/api/sessions/sync":
                 if body.keys() != {"sessions"}:
                     raise ValueError("请提供 sessions 数组。")
-                return self.reply(board.sync_sessions(body["sessions"]))
+                return self.saved(board, board.sync_sessions(body["sessions"]))
             if route == "/api/refresh":
                 if body.keys() - {"fetch", "azure"} or any(type(v) is not bool for v in body.values()):
                     raise ValueError("fetch 和 azure 必须为布尔值。")
-                return self.reply(board.sync(fetch=body.get("fetch", True), include_azure=body.get("azure", True)))
+                return self.saved(board, board.sync(fetch=body.get("fetch", True), include_azure=body.get("azure", True)))
             if route in ("/api/branches/annotate", "/api/prod/annotate"):
                 group = "branches" if route == "/api/branches/annotate" else "prodItems"
-                return self.reply(board.annotate(group, body.pop("key", None), body, by="user", existing=True))
+                return self.saved(board, board.annotate(group, body.pop("key", None), body, by="user", existing=True))
             if route == "/api/requirements/create":
-                return self.reply(board.create_requirement(body, by="user"))
+                return self.saved(board, board.create_requirement(body, by="user"))
             if route == "/api/requirements/update":
-                return self.reply(board.update_requirement(body.pop("id", None), body, by="user"))
+                return self.saved(board, board.update_requirement(body.pop("id", None), body, by="user"))
             if route == "/api/requirements/delete":
                 if body.keys() != {"id"}:
                     raise ValueError("删除需求时只需提供需求编号。")
-                return self.reply(board.delete_requirement(body["id"]))
+                return self.saved(board, board.delete_requirement(body["id"]))
         return self.reply({"error": "未找到请求的资源。"}, 404)
 
     def do_GET(self):
@@ -149,6 +191,7 @@ def create_server(board=None, port=None, *, root=None):
     port = settings["port"] if port is None else port
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.root = root
+    server.cloud = BackgroundSync()
     # Only an explicitly injected in-memory board needs a fallback configuration.
     server.settings = settings if board and not (root / "config.json").is_file() else None
     return server

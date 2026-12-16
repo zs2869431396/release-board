@@ -48,6 +48,7 @@ class Page:
     """Sequential DevTools commands over the browser's local, uncompressed WebSocket."""
     def __init__(self, sock, stream, port, path):
         self.sock, self.stream, self.sequence = sock, stream, 0
+        self.on_event = None
         nonce = base64.b64encode(os.urandom(16)).decode()
         sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                       f"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {nonce}\r\n"
@@ -87,6 +88,8 @@ class Page:
         self.send(json.dumps(dict(id=self.sequence, method=method, params=params)).encode())
         while True:
             packet = self.receive()
+            if self.on_event and "method" in packet:
+                self.on_event(packet["method"], packet.get("params", {}))
             if packet.get("id") == self.sequence:
                 if "error" in packet:
                     raise RuntimeError(packet["error"])

@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def now():
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat()
 
 
 class ScanError(Exception):

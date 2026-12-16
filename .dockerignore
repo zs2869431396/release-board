@@ -1,0 +1,10 @@
+*
+!server.py
+!sync_server.py
+!sync_engine.py
+!scanner.py
+!state_store.py
+!static/
+!static/**
+!assets/
+!assets/**

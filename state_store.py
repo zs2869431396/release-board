@@ -2,11 +2,14 @@
 import json
 import os
 import re
+import socket
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
 
 import scanner
 
@@ -23,6 +26,7 @@ REQ_FIELDS = {"title": 200, "requester": 100, "description": 4000, "status": 16,
 MILESTONES = {"doing": "startedAt", "testing": "testingAt", "done": "doneAt"}
 SESSION_FIELDS = ("agent", "sessionTitle", "sessionId")
 DOC_FIELDS = ("obsidianMemoPath", "obsidianRequirementsPath")
+SYNC_DEFAULTS = dict(enabled=False, serverUrl="", token="", deviceId="", deviceName="", timeoutSeconds=10)
 
 
 class Busy(Exception):
@@ -83,20 +87,68 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def normalize_sync(options):
+    if not isinstance(options, dict) or options.keys() - SYNC_DEFAULTS.keys():
+        raise ValueError("同步配置字段无效。")
+    sync = {**SYNC_DEFAULTS, **options}
+    if type(sync["enabled"]) is not bool or type(sync["timeoutSeconds"]) is not int or sync["timeoutSeconds"] < 1:
+        raise ValueError("enabled 必须为布尔值，timeoutSeconds 必须为正整数。")
+    for key in ("serverUrl", "token", "deviceId", "deviceName"):
+        value = sync[key]
+        if not isinstance(value, str) or re.search(r"[\x00-\x1f\ud800-\udfff]", value):
+            raise ValueError("同步设置需要有效文本。")
+        sync[key] = value.strip()
+    sync["serverUrl"] = sync["serverUrl"].rstrip("/")
+    if sync["serverUrl"]:
+        url = urlsplit(sync["serverUrl"])
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.query or url.fragment or url.port == 0 or re.search(r"[\s\\]", sync["serverUrl"])):
+            raise ValueError("同步地址须为不含凭据和查询参数的 HTTP(S) 地址。")
+    return sync
+
+
+def public_sync(settings, project=None, state=None):
+    sync = dict(settings.get("sync", SYNC_DEFAULTS))
+    token = sync.pop("token")
+    return dict(sync, deviceName=sync["deviceName"] or socket.gethostname(), hasToken=bool(token),
+                tokenPreview=("****" + (token[-4:] if len(token) > 4 else "")) if token else "",
+                projectSyncEnabled=bool(project and project["syncEnabled"]),
+                lastSyncedAt=(state or {}).get("lastSyncedAt"), lastSyncError=(state or {}).get("lastSyncError"))
+
+
+def save_config(root, settings):
+    normalized = normalize_config(settings)
+    if "sync" in settings:
+        if not normalized["sync"]["deviceId"]:
+            normalized["sync"]["deviceId"] = str(uuid.uuid4())
+    else:
+        # Keep the original first-run file format until sync settings are saved.
+        normalized.pop("sync")
+    write_json(Path(root) / "config.json", normalized)
+    return normalized
+
+
+def validate_project_id(key):
+    if not isinstance(key, str) or not re.fullmatch("[a-z0-9-]+", key) or PureWindowsPath(key).is_reserved():
+        raise ValueError("项目 ID 无效。")
+    return key
+
+
 def normalize_config(config):
     if not isinstance(config, dict):
         raise ValueError("项目配置必须是 JSON 对象。")
     if "projects" not in config and "repoPath" in config:
         # Accept a single repository in memory without importing unrelated snapshots.
-        project = {k: v for k, v in config.items() if k not in ("port", "staleDays", "defaultProjectId")}
+        project = {k: v for k, v in config.items() if k not in ("port", "staleDays", "defaultProjectId", "sync")}
         name = Path(str(project["repoPath"])).name
         project.setdefault("id", scanner.project_id(name))
         project.setdefault("name", name or project["id"])
         project.setdefault("qaBranch", "origin/qa")
         project.setdefault("mainBranch", "origin/main")
         config = dict(port=config.get("port", 18420), defaultProjectId=project["id"],
-                      staleDays=config.get("staleDays", 7), projects=[project])
+                      staleDays=config.get("staleDays", 7), projects=[project], sync=config.get("sync", {}))
     settings = {"port": 18420, "staleDays": 7, "defaultProjectId": None, **config}
+    settings["sync"] = normalize_sync(config.get("sync", {}))
     if type(settings["port"]) is not int or not 1 <= settings["port"] <= 65535:
         raise ValueError("port 必须是 1 到 65535 之间的整数。")
     if not isinstance(settings.get("projects"), list) or not all(isinstance(p, dict) for p in settings["projects"]):
@@ -104,14 +156,18 @@ def normalize_config(config):
     if type(settings["staleDays"]) is not int or not 0 <= settings["staleDays"] <= 999999999:
         raise ValueError("staleDays 必须为非负整数。")
     ids, paths, docs = set(), set(), set()
+    settings["projects"] = [{"syncEnabled": False, **p} for p in settings["projects"]]
     for item in settings["projects"]:
-        key = item.get("id")
-        if (not isinstance(key, str) or not re.fullmatch("[a-z0-9-]+", key)
-                or PureWindowsPath(key).is_reserved() or key in ids):
+        key = validate_project_id(item.get("id"))
+        if key in ids:
             raise ValueError("项目 ID 无效或已被使用。")
         ids.add(key)
+        if type(item["syncEnabled"]) is not bool:
+            raise ValueError("syncEnabled 必须为布尔值。")
         for field in ("name", "repoPath", "qaBranch", "mainBranch"):
             value = item.get(field)
+            if field == "repoPath" and value == "":
+                continue
             if not isinstance(value, str) or not value.strip() or re.search(r"[\x00-\x1f\ud800-\udfff]", value):
                 raise ValueError(f"项目 {field} 无效。")
             if field.endswith("Branch") and (value.startswith("-") or re.search(r"[\s~^:?*\[\\]|\.\.", value)):
@@ -124,10 +180,11 @@ def normalize_config(config):
             raise ValueError("cutoffDate 必须为日期文本。")
         if item.get("azure") is not None and not isinstance(item["azure"], dict):
             raise ValueError("azure 必须为对象或 null。")
-        path = Path(item["repoPath"]).resolve()
-        if path in paths:
-            raise ValueError("仓库已经配置。")
-        paths.add(path)
+        if item["repoPath"]:
+            path = Path(item["repoPath"]).resolve()
+            if path in paths:
+                raise ValueError("仓库已经配置。")
+            paths.add(path)
         for field in DOC_FIELDS:
             if item.get(field) is None:
                 continue
@@ -148,7 +205,7 @@ def load_config(root=ROOT):
     try:
         config = json.loads((Path(root) / "config.json").read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        config = {"projects": []}
+        return dict(port=18420, staleDays=7, defaultProjectId=None, projects=[])
     return normalize_config(config)
 
 
@@ -156,6 +213,8 @@ def matching_projects(settings, path):
     root, common = scanner.repository(path)
     matches = []
     for item in settings["projects"]:
+        if not item["repoPath"]:
+            continue
         configured = Path(item["repoPath"]).resolve()
         if configured == root:
             matches.append(item)
@@ -189,22 +248,27 @@ def project_list(settings):
     # Azure resource details and Obsidian destinations stay in the local config.
     if not settings["projects"]:
         return dict(defaultProjectId=None, projects=[])
-    fields = ("id", "name", "repoPath", "qaBranch", "mainBranch")
+    fields = ("id", "name", "repoPath", "qaBranch", "mainBranch", "syncEnabled")
     return dict(defaultProjectId=settings["defaultProjectId"], staleDays=settings["staleDays"],
                 projects=[{k: p[k] for k in fields} for p in settings["projects"]])
 
 
 def add_project(root, options):
-    if not isinstance(options, dict) or not options.get("repoPath"):
+    if not isinstance(options, dict) or "repoPath" not in options:
         raise ValueError("请提供仓库路径。")
-    item = scanner.detect_project(options["repoPath"])
+    if options["repoPath"] == "":
+        key = validate_project_id(options.get("id"))
+        item = dict(id=key, name=key, repoPath="", qaBranch="origin/qa", mainBranch="origin/main")
+    else:
+        item = scanner.detect_project(options["repoPath"])
+    item["syncEnabled"] = False
     if options.keys() - item.keys() or any(options.get(k) for k in (*DOC_FIELDS, "azure")):
         raise ValueError("请在本地配置文件中设置 Obsidian 路径和 Azure 信息。")
     item.update({k: v for k, v in options.items() if k != "repoPath"})
     root = Path(root)
     with exclusive(root / ".config.lock"):
         settings = load_config(root)
-        if matching_projects(settings, item["repoPath"]):
+        if item["repoPath"] and matching_projects(settings, item["repoPath"]):
             raise ValueError("该仓库或其工作树已配置项目。")
         if not settings["projects"]:
             settings["defaultProjectId"] = item["id"]
@@ -212,7 +276,7 @@ def add_project(root, options):
         normalize_config(settings)
         if (root / "data" / item["id"] / "state.json").exists():
             raise ValueError("此 ID 已有保留数据，请选用其他 ID。")
-        write_json(root / "config.json", settings)
+        save_config(root, settings)
     return item
 
 
@@ -225,7 +289,7 @@ def remove_project(root, project):
             raise ValueError("请先在配置中更换默认项目。")
         # Unregister only. An old client must never write to another repo under this ID.
         settings["projects"].remove(item)
-        write_json(root / "config.json", settings)
+        save_config(root, settings)
     return dict(id=project, deleted=True)
 
 
@@ -276,23 +340,39 @@ def apply_edit(entry, changes, by, force=False):
         raise Locked("用户已锁定 " + "、".join(sorted(conflict)) + "，未写入任何字段。")
     if by == "user":
         locked.update(changes)
-    entry.update(changes, updatedBy=by, updatedAt=scanner.now(), userLockedFields=sorted(locked))
+    # A later edit to another field must not advance this field's clock.
+    clocks = entry.setdefault("fieldUpdatedAt", {})
+    authors = entry.setdefault("fieldUpdatedBy", {})
+    if entry.get("updatedAt") and not clocks:
+        for key in (REQ_FIELDS.keys() if "id" in entry else {"summary", "status", "note", "checked"}) & entry.keys():
+            clocks[key] = entry["updatedAt"]
+            authors[key] = "user" if key in locked else entry.get("updatedBy")
+    now = scanner.now()
+    for key in changes:
+        clocks[key] = now
+        authors[key] = "user" if force and key in locked else by
+    entry.update(changes, updatedBy=by, updatedAt=now, userLockedFields=sorted(locked))
 
 
 def session_key(row):
-    return (row["sessionId"],) if row["sessionId"] else (row["agent"], row["sessionTitle"])
+    if row.get("deviceId"):
+        return "device", row["deviceId"], row.get("sessionId") or row.get("sessionTitle")
+    return (row["sessionId"],) if row.get("sessionId") else (row.get("agent"), row.get("sessionTitle"))
 
 
-def link_session(entry):
+def link_session(entry, device=None):
     history = entry.setdefault("sessions", [])
     if not any(entry.get(k) for k in SESSION_FIELDS):
         return
     session = {k: entry.get(k, "") for k in (*SESSION_FIELDS, "branch")}
+    if device:
+        session.update(device)
+    session["updatedAt"] = entry.get("updatedAt") or entry.get("createdAt") or scanner.now()
     for previous in history:
         if session_key(previous) == session_key(session):
             previous.update(session)
             return
-    history.append(dict(session, linkedAt=entry.get("updatedAt") or entry.get("createdAt") or scanner.now()))
+    history.append(dict(session, linkedAt=session["updatedAt"]))
 
 
 def timestamp(value):
@@ -302,26 +382,26 @@ def timestamp(value):
         return None
 
 
-def merge_sessions(previous, sessions):
+def merge_sessions(previous, sessions, *, device=None, limit=40):
     if not isinstance(sessions, list):
         raise ValueError("sessions 必须为会话数组。")
-    fields = (*SESSION_FIELDS, "branch", "status")
+    fields = (*SESSION_FIELDS, "branch", "status", "deviceName", "deviceId", "environmentId")
     existing = {session_key(row): row for row in previous}
     updates = {}
     now = scanner.now()
     for row in sessions:
         if not isinstance(row, dict) or row.keys() - {*fields, "updatedAt"}:
             raise ValueError("会话字段无效。")
-        values = {}
+        values = dict(device or {})
         for key in fields:
             if key not in row:
                 continue
             value = row[key]
-            if (not isinstance(value, str) or len(value) > (100 if key == "status" else REQ_FIELDS[key])
+            if (not isinstance(value, str) or len(value) > (100 if key == "status" else REQ_FIELDS.get(key, 256))
                     or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", value)):
                 raise ValueError("会话文本无效或过长。")
             values[key] = safe(value)
-        session = {**dict.fromkeys(fields, ""), **values}
+        session = {**dict.fromkeys((*SESSION_FIELDS, "branch", "status"), ""), **values}
         if not session["sessionId"] and not session["sessionTitle"]:
             raise ValueError("请提供会话 ID 或标题。")
         updated = row.get("updatedAt", now)
@@ -334,10 +414,10 @@ def merge_sessions(previous, sessions):
             updates[key] = dict(old or session, **values, updatedAt=when.isoformat())
     # New imports win ties with previous batches. Preserve the supplied order within a batch.
     merged = [*updates.values(), *(row for key, row in existing.items() if key not in updates)]
-    return sorted(merged, key=lambda s: timestamp(s["updatedAt"]), reverse=True)[:40]
+    return sorted(merged, key=lambda s: timestamp(s["updatedAt"]), reverse=True)[:limit]
 
 
-def edit_requirement(state, entry, changes, by, force=False):
+def edit_requirement(state, entry, changes, by, force=False, device=None):
     if not changes or changes.keys() - REQ_FIELDS.keys():
         raise ValueError("请指定可编辑的需求字段。")
     fields = {}
@@ -372,17 +452,17 @@ def edit_requirement(state, entry, changes, by, force=False):
             fields["sessionId"] = ""
     apply_edit(entry, fields, by, force)
     if fields.keys() & {*SESSION_FIELDS, "branch"}:
-        link_session(entry)
+        link_session(entry, device)
     milestone = MILESTONES.get(entry["status"])
     if old_status != entry["status"] and milestone and not entry[milestone]:
         entry[milestone] = entry["updatedAt"]
 
 
-def append_requirement(state, changes, by):
+def append_requirement(state, changes, by, device=None):
     entry = dict.fromkeys(REQ_FIELDS, "")
     entry.update(id=f"REQ-{state['nextReqSeq']:03d}", status="todo", priority="normal",
                  startedAt=None, testingAt=None, doneAt=None, userLockedFields=[], sessions=[])
-    edit_requirement(state, entry, changes, by)
+    edit_requirement(state, entry, changes, by, device=device)
     entry["createdAt"] = entry["updatedAt"]
     state["requirements"].append(entry)
     state["nextReqSeq"] += 1
@@ -391,10 +471,17 @@ def append_requirement(state, changes, by):
 def init_requirements(state):
     # An existing sequence survives deleting the last row. Never reuse a deleted ID.
     rows = state.setdefault("requirements", [])
-    floor = max((int(row["id"].removeprefix("REQ-")) for row in rows), default=0) + 1
+    ids = {row["id"] for row in rows} | state.setdefault("deletedRequirements", {}).keys()
+    floor = max((int(key[4:]) for key in ids if re.fullmatch(r"REQ-\d+", key)), default=0) + 1
     state["nextReqSeq"] = max(state.get("nextReqSeq", 1), floor)
     for row in rows:
-        link_session(row)
+        if "sessions" not in row:
+            link_session(row)
+
+
+def delete_requirement(state, req_id):
+    state["requirements"].remove(find_requirement(state, req_id))
+    state.setdefault("deletedRequirements", {})[req_id] = scanner.now()
 
 
 def merged_status(req, facts, notes):
@@ -441,6 +528,12 @@ def empty_state():
 def view(state):
     facts = state["facts"]
     result = dict(facts, versionToken=state["versionToken"], recentSessions=state.get("recentSessions", []))
+    result["entries"] = state["annotations"]["branches"]
+    result["deviceSnapshots"] = state.get("deviceSnapshots", {})
+    result["crossDeviceBranches"] = [
+        dict(row, deviceId=key, deviceName=device["deviceName"], syncedAt=device["syncedAt"])
+        for key, device in sorted(result["deviceSnapshots"].items()) for row in device["branches"]
+    ]
     for field in ("projectId", "projectName", "staleDays", "azureEnabled"):
         if field in state:
             result[field] = state[field]
@@ -498,6 +591,23 @@ class Board:
         self.sync_lock = directory / ".sync.lock"
         self.memo, self.requirements_doc = (Path(self.config[k]) if self.config.get(k) else None for k in DOC_FIELDS)
 
+    @property
+    def sync_enabled(self):
+        return self.settings["sync"]["enabled"] and self.config["syncEnabled"]
+
+    def device(self):
+        if self.sync_enabled and self.settings["sync"]["deviceId"]:
+            sync = self.settings["sync"]
+            return dict(deviceId=sync["deviceId"], deviceName=sync["deviceName"] or socket.gethostname())
+        return {}
+
+    def model(self, state=None):
+        state = self.read() if state is None else state
+        model = dict(view(state), mode="local", sync=public_sync(self.settings, self.config, state))
+        model["crossDeviceBranches"] = [row for row in model["crossDeviceBranches"]
+                                        if row["deviceId"] != model["sync"]["deviceId"]]
+        return model
+
     def _initialize(self, state):
         if state.get("projectId", self.id) != self.id:
             raise ValueError("项目快照与所选项目不一致。")
@@ -516,7 +626,7 @@ class Board:
 
     def _save(self, state):
         state["versionToken"] = str(max(time.time_ns(), int(state["versionToken"]) + 1))
-        model = view(state)
+        model = self.model(state)
         documents = [(path, renderer(model, markdown=True)) for path, renderer in
                      ((self.memo, render), (self.requirements_doc, render_requirements)) if path]
         write_json(self.path, state)
@@ -530,7 +640,23 @@ class Board:
             raise OSError("看板已保存，" + "、".join(failed) + " 写入失败。请检查文件权限并重试同步。")
         return model
 
+    def save_synced_state(self, state, server_time):
+        """Commit under the caller's state lock, using this checkout's display and export settings."""
+        self._initialize(state)
+        state.update(lastSyncedAt=server_time, lastSyncError=None)
+        self._save(state)
+
+    def record_sync_error(self, message):
+        with exclusive(self.state_lock):
+            state = self.read()
+            if state.get("lastSyncError") != message:
+                state["lastSyncError"] = message
+                state["versionToken"] = str(max(time.time_ns(), int(state["versionToken"]) + 1))
+                write_json(self.path, state)
+
     def sync(self, *, fetch=True, include_azure=True):
+        if not self.config["repoPath"]:
+            return self.model()
         with exclusive(self.sync_lock, wait=False):
             old = self.read()
             tracked = set(old["annotations"]["branches"])
@@ -560,60 +686,70 @@ class Board:
                 state["facts"] = facts
                 return self._save(state)
 
-    def sync_sessions(self, sessions):
+    def sync_sessions(self, sessions, *, device_name=None, environment_id=None):
         with exclusive(self.state_lock):
             state = self.read()
-            state["recentSessions"] = merge_sessions(state["recentSessions"], sessions)
+            device = self.device()
+            if device_name:
+                device["deviceName"] = safe(device_name)
+            if environment_id:
+                device["environmentId"] = safe(environment_id)
+            limit = 80 if self.sync_enabled or state.get("deviceSnapshots") else 40
+            state["recentSessions"] = merge_sessions(state["recentSessions"], sessions, device=device, limit=limit)
             return self._save(state)
 
     def create_requirement(self, changes, *, by="ai"):
         with exclusive(self.state_lock):
             state = self.read()
-            append_requirement(state, changes, by)
+            append_requirement(state, changes, by, self.device())
             return self._save(state)
 
     def update_requirement(self, req_id, changes, *, by="ai", force=False):
         with exclusive(self.state_lock):
             state = self.read()
             entry = find_requirement(state, req_id)
-            edit_requirement(state, entry, changes, by, force)
+            edit_requirement(state, entry, changes, by, force, self.device())
             return self._save(state)
 
     def delete_requirement(self, req_id):
         with exclusive(self.state_lock):
             state = self.read()
-            state["requirements"].remove(find_requirement(state, req_id))
+            delete_requirement(state, req_id)
             return self._save(state)
 
     def annotate(self, group, key, changes, *, by="ai", force=False, existing=False):
-        if group not in ("branches", "prodItems") or by not in ("ai", "user"):
-            raise ValueError("标注类型或编辑来源无效。")
-        if not isinstance(key, str) or not key.strip() or len(key) > 512 or any(c.isspace() for c in key):
-            raise ValueError("条目标识无效。")
-        allowed = {"summary", "status", "note"} if group == "branches" else {"checked", "note"}
-        if not changes or changes.keys() - allowed:
-            raise ValueError("请指定可编辑的字段。")
-        for field, value in changes.items():
-            if field == "checked":
-                if type(value) is not bool:
-                    raise ValueError("checked 必须为布尔值。")
-            elif not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
-                raise ValueError("文本无效或超过 2000 个字符。")
-            elif field == "status" and value not in STATUS:
-                raise ValueError("未知分支状态。")
         with exclusive(self.state_lock):
             state = self.read()
-            facts = state["facts"]
-            if group == "branches":
-                key = branch_key(facts, key, state["annotations"]["branches"])
-                rows = all_branches(facts)
-            else:
-                rows = facts.get("prodItems", [])
-            if (existing or group == "prodItems") and not any(row["key"] == key for row in rows):
-                raise ValueError("条目已不在当前清单中，请刷新。")
-            entry = state["annotations"][group].setdefault(key, default_entry(group))
-            apply_edit(entry, changes, by, force)
+            annotate_entry(state, group, key, changes, by=by, force=force, existing=existing)
             return self._save(state)
+
+
+def annotate_entry(state, group, key, changes, *, by="user", force=False, existing=False):
+    if group not in ("branches", "prodItems") or by not in ("ai", "user"):
+        raise ValueError("标注类型或编辑来源无效。")
+    if not isinstance(key, str) or not key.strip() or len(key) > 512 or any(c.isspace() for c in key):
+        raise ValueError("条目标识无效。")
+    allowed = {"summary", "status", "note"} if group == "branches" else {"checked", "note"}
+    if not changes or changes.keys() - allowed:
+        raise ValueError("请指定可编辑的字段。")
+    for field, value in changes.items():
+        if field == "checked":
+            if type(value) is not bool:
+                raise ValueError("checked 必须为布尔值。")
+        elif not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
+            raise ValueError("文本无效或超过 2000 个字符。")
+        elif field == "status" and value not in STATUS:
+            raise ValueError("未知分支状态。")
+    facts = state["facts"]
+    if group == "branches":
+        key = branch_key(facts, key, state["annotations"]["branches"])
+        rows = all_branches(facts)
+    else:
+        rows = facts.get("prodItems", [])
+    if (existing or group == "prodItems") and not any(row["key"] == key for row in rows):
+        raise ValueError("条目已不在当前清单中，请刷新。")
+    entry = state["annotations"][group].setdefault(key, default_entry(group))
+    apply_edit(entry, changes, by, force)
 
 
 def find_requirement(state, req_id):

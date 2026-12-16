@@ -8,18 +8,32 @@
   <link rel="stylesheet" href="/board.css">
   <script src="/board.js" defer></script>
 </head>
-<body>
+<body class="starting">
+  <div id="login" hidden>
+    <form id="loginForm" class="welcomePanel">
+      <img src="/favicon.ico" width="48" height="48" alt="">
+      <h1>登录 Release Board 云端看板</h1>
+      <label><span class="label">访问令牌（Token）</span>
+        <input type="password" id="loginToken" autocomplete="current-password" placeholder="输入服务器的访问令牌" required>
+      </label>
+      <p id="loginError" class="error" role="alert" hidden></p>
+      <button class="solid" id="loginButton">登录</button>
+    </form>
+  </div>
   <aside class="sidebar">
-    <div class="brand"><span data-icon="branch"></span>发布看板</div>
+    <div class="brand"><span data-icon="branch"></span>发布看板
+      <small class="cloudBadge" hidden data-icon="cloud">云端同步视图</small>
+      <button id="menu" data-icon="menu" aria-label="看板导航" aria-expanded="false" aria-controls="navigation"></button>
+    </div>
     <div class="projectBar">
       <select id="projectSelect" aria-label="切换项目" disabled></select>
       <button id="addProject" aria-label="添加项目" title="添加或移除项目" data-icon="plus" disabled></button>
     </div>
     <div class="environments" id="environments" aria-label="环境状态"></div>
-    <nav aria-label="看板导航">
+    <nav id="navigation" aria-label="看板导航">
       <button data-view="overview" data-icon="grid" aria-current="page">一屏总览</button>
       <button data-view="requirements" data-icon="tasks">需求清单<span></span></button>
-      <button data-view="mine" data-icon="inbox">待进测试<span></span></button>
+      <button data-view="mine" data-icon="inbox"><b id="branchLabel">待进测试</b><span></span></button>
       <button data-view="prod" data-icon="send">待发正式<span></span></button>
       <button data-view="preview" data-icon="screen" hidden>预览测试机<span></span></button>
       <button data-view="team" data-icon="users">同事开发中<span></span></button>
@@ -29,10 +43,12 @@
         <summary><span data-icon="alert"></span><span id="warningCount"></span><span data-icon="right"></span></summary>
         <p id="issues"></p>
       </details>
-      <button id="refresh" class="outlined" data-icon="refresh">刷新状态</button>
+      <button id="syncSettings" data-icon="cloud">云同步<span id="syncStatus"></span></button>
+      <button id="refresh" class="outlined" data-icon="refresh">刷新本地仓库</button>
       <div id="stamp">正在读取…</div>
       <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
       <button id="theme"></button>
+      <button id="logout" data-icon="logout" hidden>退出登录</button>
     </div>
   </aside>
   <main>
@@ -40,13 +56,21 @@
       <div class="welcomePanel">
         <img src="/favicon.ico" width="58" height="58" alt="">
         <h1 id="welcome">欢迎使用 Release Board</h1>
-        <p>添加你的第一个本地 Git 仓库</p>
-        <button class="solid" id="firstProject" data-icon="plus">添加项目</button>
-        <small>自动识别分支和提交人，配置与记录保存在本机。</small>
+        <div id="welcomeLocal">
+          <p>添加你的第一个本地 Git 仓库</p>
+          <button class="solid" id="firstProject" data-icon="plus">添加项目</button>
+          <small>自动识别分支和提交人，配置与记录保存在本机。</small>
+          <button id="firstSync" data-icon="cloud">从云端导入项目</button>
+        </div>
+        <div id="welcomeCloud" hidden>
+          <p>云端暂无项目</p>
+          <small>在电脑上为项目开启云同步后，就能在这里查看。</small>
+          <button id="emptyLogout" data-icon="logout">退出登录</button>
+        </div>
       </div>
     </section>
     <header>
-      <h1 id="heading">一屏总览</h1>
+      <div><h1 id="heading">一屏总览</h1><small id="unbound" hidden>云端同步项目（未绑定本地仓库）</small></div>
       <div id="tools">
         <label id="filter" hidden><input type="checkbox" id="hide" checked>隐藏已放弃</label>
         <label id="searchBox" data-icon="search" hidden><input type="search" id="search" placeholder="搜索功能或备注" aria-label="搜索功能或备注"></label>
@@ -84,11 +108,46 @@
         <label><span class="label">主分支</span><input name="mainBranch" required></label>
       </div>
       <label><span class="label">我的提交署名</span><input name="ownerAuthors" placeholder="多个署名用逗号分隔，选填"></label>
+      <label class="checkLabel"><input type="checkbox" name="syncEnabled">开启此项目的云同步（默认关闭）</label>
       <p id="projectError" role="alert" hidden></p>
       <div class="dialogActions">
         <button type="button" id="deleteProject" hidden>移除当前项目</button>
         <button type="button" id="cancelProject">取消</button>
         <button type="submit" class="solid" id="saveProject">添加项目</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="syncDialog" aria-labelledby="syncHeading">
+    <form id="syncForm" autocomplete="off">
+      <div class="dialogTop">
+        <h2 id="syncHeading" data-icon="cloud">云同步设置</h2>
+        <button type="button" aria-label="关闭" data-icon="close" id="closeSync"></button>
+      </div>
+      <label class="timer syncSwitch">启用云端跨电脑同步<input id="syncEnabled" type="checkbox" role="switch"><span></span></label>
+      <label><span class="label">本机设备名称</span>
+        <input id="deviceName" placeholder="公司电脑 / 家里电脑">
+      </label>
+      <div class="pair">
+        <label><span class="label">同步服务器地址</span>
+          <input type="url" id="serverUrl" placeholder="https://board.example.com" spellcheck="false">
+        </label>
+        <label><span class="label">访问令牌（Token）</span>
+          <input type="password" id="syncToken" placeholder="输入访问令牌" autocomplete="new-password">
+        </label>
+      </div>
+      <div>
+        <h3>选择哪些项目参与云同步</h3>
+        <div id="syncProjects"></div>
+      </div>
+      <details id="importPanel">
+        <summary data-icon="right">从云端导入项目</summary>
+        <div id="remoteProjects"></div>
+      </details>
+      <p id="syncMessage" role="status" hidden></p>
+      <div class="dialogActions">
+        <button type="button" id="testSync">测试连接</button>
+        <button type="button" id="syncNow" class="outlined" data-icon="refresh">立即同步</button>
+        <button type="submit" class="solid" id="saveSync">保存设置</button>
       </div>
     </form>
   </dialog>

@@ -1,5 +1,9 @@
 config.json
 data/
+cloud-data/
+dist/
+*.env
+.env
 edge-profile/
 __pycache__/
 *.pyc

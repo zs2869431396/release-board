@@ -1,0 +1,19 @@
+services:
+  sync:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      SYNC_TOKEN: ${SYNC_TOKEN:?Set a strong SYNC_TOKEN outside the repository}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    ports:
+      - "127.0.0.1:18421:18421"
+    volumes:
+      - board-data:/var/lib/board
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  board-data:

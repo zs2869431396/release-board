@@ -1,8 +1,9 @@
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
-
 function Find-ReleaseBoardPython {
+    param([string]$Root = $PSScriptRoot, [switch]$Console)
     $candidates = @(
+        Join-Path $Root 'runtime\python\pythonw.exe'
+        Join-Path $Root 'runtime\python\python.exe'
         foreach ($name in 'pythonw.exe', 'python.exe', 'py.exe') {
             Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue |
                 Select-Object -ExpandProperty Source
@@ -22,19 +23,24 @@ function Find-ReleaseBoardPython {
     foreach ($exe in ($candidates | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
         # Avoid opening the Store when only an app execution alias is installed.
-        if ($exe -like '*\Microsoft\WindowsApps\python*.exe') { continue }
+        if ($exe -like '*\Microsoft\WindowsApps\*.exe') { continue }
+        if ($Console -and [IO.Path]::GetFileName($exe) -eq 'pythonw.exe') { continue }
         $prefix = if ([IO.Path]::GetFileName($exe) -eq 'py.exe') { '-3 ' } else { '' }
         $probe = $prefix + '-I -S -c "import sys; sys.exit(sys.version_info < (3, 12))"'
         try {
             $check = Start-Process -FilePath $exe -ArgumentList $probe -WindowStyle Hidden -PassThru
             if (-not $check.WaitForExit(4000)) { $check.Kill(); continue }
             if ($check.ExitCode -eq 0) {
-                return [pscustomobject]@{ Executable = $exe; Arguments = $prefix + 'server.py' }
+                return [pscustomobject]@{ Executable = $exe; Prefix = $prefix }
             }
         } catch { continue }
     }
-    throw 'Release Board needs Python 3.12 or newer. Install Python and add it to PATH.'
+    return $null
 }
+
+# The installer dot-sources the same interpreter probe without starting the app.
+if ($MyInvocation.InvocationName -eq '.') { return }
+$root = $PSScriptRoot
 
 function Test-ReleaseBoardHealth {
     $request = [Net.HttpWebRequest]::Create("$url/api/health")
@@ -65,7 +71,8 @@ try {
     $url = "http://127.0.0.1:$port"
     if (-not (Test-ReleaseBoardHealth)) {
         $python = Find-ReleaseBoardPython
-        Start-Process -FilePath $python.Executable -WorkingDirectory $root -ArgumentList $python.Arguments -WindowStyle Hidden
+        if (-not $python) { throw 'Release Board needs Python 3.12 or newer. Run install.cmd to set it up.' }
+        Start-Process -FilePath $python.Executable -WorkingDirectory $root -ArgumentList ($python.Prefix + 'server.py') -WindowStyle Hidden
         $watch = [Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 130

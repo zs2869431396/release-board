@@ -36,6 +36,14 @@ svg {width:16px;height:16px;flex:none;vertical-align:middle;fill:none;stroke:cur
 .brand {display:flex;align-items:center;gap:10px;font-size:15px;font-weight:650;padding:21px 9px 0}
 .brand span {background:var(--ink);color:var(--side);width:24px;height:24px;border-radius:7px;display:grid;place-items:center}
 .brand svg {stroke-width:2.2}
+#menu,.starting :is(.sidebar,main) {display:none}
+.cloud .brand {flex-wrap:wrap}
+.cloud .projectBar::after {right:12px}
+.cloudBadge,.devicePill {display:inline-flex;align-items:center;gap:5px;padding:2px 7px;background:var(--soft);
+  color:var(--body);font-weight:400;font-size:11.5px;line-height:18px;border-radius:6px}
+.cloudBadge svg {width:14px;color:var(--blue);stroke-width:1.7}
+#unbound {font-size:11px;color:var(--muted)}
+#branchLabel {font-weight:inherit}
 .projectBar,.pathRow,.executionHead {display:flex;align-items:center;gap:8px}
 .projectBar {gap:3px;position:relative}
 .projectBar::after {content:"";position:absolute;right:40px;top:11px;width:5px;height:5px;
@@ -75,11 +83,14 @@ nav button:hover,#theme:hover {color:var(--ink)}
 .timer input:focus-visible+span {outline:2px solid var(--muted)}
 .timer input:checked+span {background:var(--ink)}
 .timer input:checked+span:after {background:var(--bg);transform:translateX(11px)}
-.foot #theme {padding:6px 8px;font-size:12px}
+.foot :is(#theme,#logout,#syncSettings) {padding:6px 8px;font-size:12px;justify-content:flex-start;color:var(--muted)}
+#syncSettings {gap:5px;border-top:1px solid var(--line);border-radius:0;padding:10px 3px}
+#syncStatus {font-size:11px;margin-left:auto;padding:2px 5px;background:var(--soft);border-radius:5px}
+.foot :is(#theme,#logout,#syncSettings):hover {color:var(--ink)}
 main {min-width:0;flex:1;display:flex;flex-direction:column}
 .onboarding :is(.sidebar,main>header,#content) {display:none}
 .onboarding main {flex:1}
-#onboarding {margin:0;flex:1;display:grid;place-items:center;overflow:auto;padding:20px;
+#onboarding,#login {margin:0;flex:1;display:grid;place-items:center;overflow:auto;padding:20px;
   background:radial-gradient(ellipse at 50% 36%,color-mix(in srgb,var(--blue) 8%,transparent),transparent 66%)}
 .welcomePanel {text-align:center;width:min(100%,460px);padding:44px 22px;border:1px solid var(--border);
   border-radius:18px;background:var(--surface);box-shadow:0 14px 48px #0001}
@@ -87,6 +98,12 @@ main {min-width:0;flex:1;display:flex;flex-direction:column}
 .welcomePanel p {color:var(--body);font-size:15px}
 .welcomePanel small {display:block;font-size:12px;color:var(--muted)}
 #firstProject {margin:26px 0 20px;padding:11px 24px;font-size:14px;border-radius:9px}
+#firstSync,#emptyLogout {margin-top:16px;padding:8px 12px;color:var(--body)}
+#loginForm {width:min(100%,394px);padding:34px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+#loginForm img {justify-self:center}
+#loginForm h1 {margin:0;font-size:20px}
+#loginForm input,#loginButton {height:44px;font-size:14px}
+#loginForm .error,#syncForm .error {color:var(--red);font-size:12px;text-align:left}
 header,.sectionHead,.drawerTop,.line,.textRow,#tools,#tools label,.label,.copyBtns,.checkLabel {display:flex;align-items:center}
 header,.sectionHead,.drawerTop {justify-content:space-between}
 header {border-bottom:1px solid var(--border);padding:0 30px;gap:12px;min-height:64px;flex-wrap:wrap}
@@ -240,11 +257,11 @@ dialog form {display:grid;grid-template-columns:minmax(0,1fr);padding:22px 24px;
 .pills button {border:1px solid var(--border);border-radius:6px;padding:4px 11px;font-size:12px;color:var(--muted);
   max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .pills button[aria-pressed=true] {background:var(--selected);color:var(--ink);border-color:var(--faint)}
-dialog form :is(input:not([type=radio]),select,textarea),#drawer.requirement :is(input,select,textarea) {
+dialog form :is(input:not([type=radio],[type=checkbox]),select,textarea),#loginForm input,#drawer.requirement :is(input,select,textarea) {
   display:block;width:100%;min-width:0;padding:7px 9px;border:1px solid var(--border);
   background:var(--bg);border-radius:6px;outline:none;line-height:1.5}
 #reqForm textarea {resize:vertical}
-dialog form :is(input,select,textarea):focus,#drawer.requirement :is(input,select,textarea):focus {border-color:var(--muted)}
+dialog form :is(input,select,textarea):focus,#loginForm input:focus,#drawer.requirement :is(input,select,textarea):focus {border-color:var(--muted)}
 #drawer.requirement {width:392px;flex-basis:392px}
 #drawer.requirement #context {letter-spacing:.3px;font-size:12px;color:var(--muted)}
 .requirement #detail {padding:18px 21px;gap:clamp(11px,1.65vh,17px)}
@@ -265,6 +282,8 @@ dialog form :is(input,select,textarea):focus,#drawer.requirement :is(input,selec
   height:25px;font-size:12px;color:var(--body)}
 .sessionHistory span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sessionHistory .agentBadge {max-width:92px}
+.sessionHistory li:has(.devicePill) {grid-template-columns:auto minmax(0,1fr) auto auto 24px}
+.sessionHistory .devicePill {max-width:74px}
 .sessionHistory button {height:24px;color:var(--muted)}
 .sessionHistory button:hover {color:var(--ink);background:var(--soft)}
 .sessionHistory svg {width:14px;height:14px}
@@ -280,6 +299,44 @@ dialog form :is(input,select,textarea):focus,#drawer.requirement :is(input,selec
 .reqActions button[data-delete]:hover {color:var(--red)}
 .timeline {border-top:1px solid var(--line);padding-top:12px;margin-top:14px;font-size:11.5px;
   justify-content:space-between;color:var(--faint);flex-wrap:wrap;gap:4px}
+
+/* Shared device snapshots and local sync settings. */
+.deviceSection {margin-top:var(--gap)}
+.deviceSection summary {display:flex}
+.deviceSection summary>svg,#importPanel summary svg {color:var(--muted);width:14px}
+.deviceSection[open] summary>svg,#importPanel[open] summary svg {transform:rotate(90deg)}
+.deviceSection summary:hover h2,#importPanel summary:hover {color:var(--ink)}
+[data-page=overview] .deviceSection>div {max-height:178px;overflow:auto;scrollbar-width:thin}
+.deviceRow,.remoteRow {display:flex;align-items:center;gap:16px;min-height:43px;padding:6px 5px;
+  font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
+.deviceRow .title {margin-right:auto;color:var(--body);font-size:13px;font-weight:500}
+.deviceRow span:not(.title) {white-space:nowrap;max-width:25%;overflow:hidden;text-overflow:ellipsis}
+.devicePill {display:inline-block;color:var(--blue);background:color-mix(in srgb,var(--blue) 9%,transparent);
+  padding:1px 7px;border-radius:5px}
+.deviceRow time {width:auto}
+#syncDialog {width:min(550px,94vw)}
+#syncForm {gap:15px}
+#syncForm h3,#importPanel summary {font-size:13px;font-weight:600;color:var(--body)}
+#syncForm .pair {grid-template-columns:repeat(2,minmax(0,1fr))}
+#syncForm :is(input:not([type=checkbox]),.outlined) {background:var(--bg)}
+#syncForm .syncSwitch {padding:10px 12px;background:var(--soft);border-radius:7px;color:var(--ink);font-size:13px}
+#syncForm .timer input:checked+span {background:var(--green)}
+#syncForm .timer input:checked+span:after {background:var(--bg)}
+#syncForm .timer span {flex:none}
+#syncProjects,#remoteProjects {font-size:12px;color:var(--muted);margin-top:6px;max-height:156px;overflow:auto;scrollbar-width:thin}
+#syncProjects p {padding:5px 0}
+.projectToggle {gap:12px;padding:9px 3px;border-bottom:1px solid var(--line)}
+.projectToggle strong,.remoteRow strong {font-weight:500;font-size:13px;color:var(--ink);overflow-wrap:anywhere;margin-right:auto}
+.projectToggle small,.remoteRow small {font-size:11.5px;white-space:nowrap}
+.remoteRow {padding-inline:3px;gap:12px}
+.remoteRow span {white-space:nowrap}
+.remoteRow:last-child {border:none}
+#importPanel summary {display:flex;gap:6px;align-items:center}
+#syncMessage {font-size:12px;color:var(--green);overflow-wrap:anywhere}
+#syncForm .dialogActions {gap:12px}
+#syncForm .dialogActions button {font-size:12px;padding:8px 12px}
+#syncForm #testSync {padding-inline:0 8px;margin-right:auto}
+#syncForm #saveSync {color:var(--bg);padding-inline:20px}
 @media(max-height:930px){
   .requirement #detail {padding-block:12px;gap:9px}
   #drawer.requirement :is(input,select,textarea) {padding-block:5px}
@@ -292,12 +349,6 @@ dialog form :is(input,select,textarea):focus,#drawer.requirement :is(input,selec
   body:has(#drawer:not([hidden])) #tools .outlined svg {display:none}
   body:has(#drawer:not([hidden])) #tools button {padding-inline:8px}
 }
-@media(max-width:740px){
-  .reqOverview {padding-block:8px;column-gap:4px}
-  .reqLine {flex-wrap:wrap;gap:0}
-  .suggestChip {margin:0 0 6px 18px}
-  .reqLine .textRow {min-width:100%}
-}
 @media(min-width:1080px){body:has(#drawer:not([hidden])) header{padding:12px 21px}
   body:has(#drawer:not([hidden])) #content{padding-inline:21px}
   body:has(#drawer:not([hidden])) #tools{gap:9px}
@@ -309,10 +360,69 @@ dialog form :is(input,select,textarea):focus,#drawer.requirement :is(input,selec
 }
 @media(max-height:805px){:root{--height:53px;--gap:12px}header,.drawerTop{min-height:54px}
   .textRow{padding-block:5px}.sectionHead{min-height:30px;padding-bottom:5px}.compact .textRow{min-height:34px}}
-@media(max-width:740px){header {padding-block:10px}#tools {gap:9px}.textRow{padding-left:5px;gap:7px}.tag{padding:0 5px}time{display:none}}
-@media(max-width:580px){body{flex-direction:column;overflow:auto}.sidebar{width:100%;flex:none;padding:10px 12px;gap:8px;border:none}
-  .brand{padding:0}.environments,nav,.foot{display:flex;flex-wrap:wrap;align-items:center;padding:0;border:none;background:none}
-  .environments{gap:18px}.env{gap:5px}nav button,.foot #theme,#refresh{font-size:12px;padding:5px 6px;gap:4px}
-  nav svg,#stamp{display:none}#warnings{border:0;padding:0;margin:0}.timer{padding:3px}#content{overflow:visible;padding-inline:12px}
-  main{flex:none}header{padding:10px 12px}.title{font-size:13px}.compact .owner{display:none}#detail{padding:16px}}
+@media(max-width:768px){
+  body {flex-direction:column;overflow:auto}
+  .sidebar {width:100%;flex:none;padding:6px 16px 12px;gap:7px;border:0;border-bottom:1px solid var(--line)}
+  .brand {padding:0;gap:9px}
+  .brand #menu {display:flex;margin-left:auto;width:44px;height:44px;color:var(--body)}
+  #menu svg {width:19px;height:19px;stroke-width:1.7}
+  .sidebar:not(.expanded) :is(.environments,nav,.foot) {display:none}
+  nav,.foot,.environments {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  #warnings,#stamp,#syncSettings {grid-column:1/-1}
+  .projectBar {gap:8px}
+  #projectSelect,#addProject {height:44px;font-size:14px}
+  #projectSelect {padding-inline:12px 26px}
+  #addProject {width:44px}
+  .projectBar::after {top:17px;right:66px}
+  .cloud .projectBar::after {right:16px}
+  main {flex:none}
+  header {padding:12px 16px;gap:8px}
+  #tools {gap:8px;flex:1 0 100%}
+  #tools :is(button,label),nav button,.foot button,.sectionHead,dialog button,#detail button,
+  .reqOverview button,.reqFilters button,#close,#reqForm .seg label,#importPanel summary,.timer,.checkLabel {min-height:44px}
+  #tools button,#addReq {flex:1;padding-inline:6px}
+  #tools button svg {display:none}
+  #searchBox {flex:1 0 100%}
+  #search {width:100%;min-width:0}
+  #content {overflow:visible;padding-inline:16px}
+  .reqOverview {padding-block:4px;gap:0;display:grid;grid-template-columns:repeat(4,1fr)}
+  .reqOverview h2 {display:none}
+  .reqOverview button {gap:5px;padding-inline:0}
+  .reqFilters {width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .reqFilters button {padding-inline:2px}
+  .reqLine {flex-wrap:wrap;gap:0;padding:0}
+  .suggestChip {margin:0 0 6px 18px}
+  .reqLine .textRow {min-width:100%}
+  .textRow {padding-left:5px;gap:7px}
+  .title {font-size:13px}
+  .tag {padding:0 5px}
+  .line time,.compact .owner {display:none}
+  .deviceRow {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 10px;padding:10px 0}
+  .deviceRow span:not(.title) {max-width:100%}
+  .deviceRow .title {margin:0}
+  .deviceRow span.devicePill {max-width:112px;justify-self:end}
+  .deviceRow time,.deviceRow>span:not(.devicePill,.title) {font-size:11.5px;color:var(--muted)}
+  [data-page=overview] .deviceSection>div {max-height:none}
+  body:has(#drawer:not([hidden])) {overflow:hidden}
+  #drawer,#drawer.requirement {width:100%;max-width:100%;border:none}
+  #close {width:44px}
+  #detail,.requirement #detail {padding:16px;gap:14px}
+  .executionHead {flex-wrap:wrap}
+  #drawer.requirement #recentSession {width:100%}
+  .sessionHistory ul {max-height:132px}
+  .sessionHistory li,.sessionHistory li:has(.devicePill) {height:44px;grid-template-columns:minmax(0,1fr) auto 40px}
+  .sessionHistory li:not(:has(.devicePill)) {grid-template-columns:minmax(0,1fr) 40px}
+  .sessionHistory :is(time,.agentBadge) {display:none}
+  .sessionHistory li span.devicePill {max-width:90px}
+  #drawer.requirement :is(input,select),dialog :is(input:not([type=checkbox],[type=radio]),select) {min-height:44px}
+  dialog form,#loginForm {padding:16px;gap:12px}
+  #syncForm .pair {grid-template-columns:1fr}
+  .dialogActions {gap:6px;flex-wrap:wrap}
+  .dialogActions span {display:none}
+  #reqForm .dialogActions {justify-content:end}
+  #syncForm .dialogActions {gap:6px}
+  #syncForm .dialogActions button,#syncForm #saveSync {padding-inline:8px}
+  .remoteRow button {padding-inline:6px}
+  #loginForm h1 {font-size:18px}
+}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

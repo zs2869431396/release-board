@@ -1,6 +1,9 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const glyph = {
+  cloud:"M6 18a5 5 0 0 1-.6-9.96A7 7 0 0 1 19 10a4 4 0 0 1-1 8Z",
+  menu:"M3 5h18M3 12h18M3 19h18",
+  logout:"M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
   plus:"M5 12h14M12 5v14",
   calendar:"M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M7 3v4M17 3v4M3 10h18m-13 5h3",
   clock:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2",
@@ -44,6 +47,9 @@ const drafts=new Map();
 let catalog, model, page="overview", selected=null, saving=0, polling=false, switching=false;
 const refreshing=new Set();
 const activeProject=()=>catalog?.projects.find(p=>p.id===model?.projectId);
+let cloud=false;
+const snapshotsOnly=()=>cloud || activeProject()?.repoPath==="";
+const shortTime=value=>value?.slice(5,16).replace("T"," ")||"";
 const hasAzure=()=>model.azureEnabled??Boolean(model.azure);
 let timer,autoTimer,redraw=false;
 const editing=()=>document.activeElement?.matches("#detail textarea,#detail input[data-field],#detail select");
@@ -71,13 +77,70 @@ async function api(path, payload) {
   } : {cache:"no-store"});
   const value = response.headers.get("Content-Type")?.includes("application/json")
     ? await response.json() : await response.text();
-  if (!response.ok) throw new Error(value.error || `请求失败 (${response.status})`);
+  if (response.status===404 && path==="auth/status") return {mode:"local"};
+  if (response.status===401 && path!=="auth/login") showLogin();
+  if (!response.ok) throw Object.assign(new Error(value.error || `请求失败 (${response.status})`),{status:response.status});
   return value;
 }
 
 function report(error) {
-  toast(error instanceof TypeError ? "本地服务连接失败，请重新打开看板。" : error.message, true);
+  if ($("login").hidden) toast(error instanceof TypeError ? "服务连接失败，请检查网络后重试。" : error.message, true);
 }
+
+function showLogin() {
+  cloud=true;
+  document.body.classList.add("starting");
+  $("login").hidden=false;
+  $("loginError").hidden=true;
+  $("toast").hidden=true;
+  document.title="登录 Release Board 云端看板";
+  selected=model=catalog=null;
+  drafts.clear();
+  page="overview";
+  document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close());
+  renderDrawer(true);
+  $("projectSelect").replaceChildren();
+  $("reqForm").reset();
+  $("search").value="";
+  $("content").replaceChildren();
+  $("loginToken").value="";
+  $("loginToken").focus();
+}
+
+async function loadBoard() {
+  await switchProject(localStorage.selectedProjectId,await api("projects"));
+  $("login").hidden=true;
+  document.body.classList.remove("starting");
+}
+
+$("loginForm").onsubmit=async event=>{
+  event.preventDefault();
+  $("loginError").hidden=true;
+  $("loginButton").disabled=true;
+  try {
+    await api("auth/login",{token:$("loginToken").value.trim()});
+    $("loginToken").value="";
+    await loadBoard();
+  } catch (error) {
+    $("loginError").hidden=false;
+    $("loginError").textContent=error.status===429?"登录尝试过多，请稍后再试。":
+      error.status===401?"访问令牌无效，请检查后重试。":"登录失败，请检查网络和服务器设置。";
+    $("loginToken").select();
+  } finally { $("loginButton").disabled=false }
+};
+$("logout").onclick=$("emptyLogout").onclick=async()=>{
+  try {
+    await reqWrites;
+    await api("auth/logout",{});
+    showLogin();
+  } catch (error) { report(error) }
+};
+
+function menu(open) {
+  $("menu").setAttribute("aria-expanded",String(open));
+  document.querySelector(".sidebar").classList.toggle("expanded",open);
+}
+$("menu").onclick=()=>menu($("menu").getAttribute("aria-expanded")!=="true");
 
 // Project management and health use the global API. Board reads and writes always name their project.
 function projectApi(path,payload,project=model?.projectId) {
@@ -87,6 +150,9 @@ function projectApi(path,payload,project=model?.projectId) {
 
 function renderProjects() {
   const picker=$("projectSelect");
+  document.body.classList.toggle("cloud",cloud);
+  $("addProject").hidden=$("syncSettings").hidden=$("welcomeLocal").hidden=cloud;
+  $("logout").hidden=$("welcomeCloud").hidden=document.querySelector(".cloudBadge").hidden=!cloud;
   picker.replaceChildren(...catalog.projects.map(p=>new Option(p.name,p.id)));
   const firstRun=catalog.projects.length===0;
   document.body.classList.toggle("onboarding",firstRun);
@@ -119,6 +185,7 @@ async function switchProject(id,projects=catalog) {
     if (next.projectId!==target) throw new Error("项目数据不匹配，请重新选择。");
     catalog=projects;
     model=next;
+    cloud=next.mode==="cloud" || cloud;
     if (target) localStorage.selectedProjectId=target;
     else localStorage.removeItem("selectedProjectId");
     renderProjects();
@@ -126,7 +193,7 @@ async function switchProject(id,projects=catalog) {
     $("toast").hidden=true;
     if (!target) return;
     navigate(page);
-    if (!model.syncedAt) refresh(hasAzure());
+    if (!snapshotsOnly() && !model.syncedAt) refresh(hasAzure());
   } finally {
     if (model) $("projectSelect").value=model.projectId;
     panels.forEach(el=>el.inert=false);
@@ -147,7 +214,13 @@ const releaseWarning=p=>/^\s*(?:⚠|注意|上线前)/u.test(p.note);
 function renderSidebar() {
   const env=(name,text,signal,reason)=>`<div class="env" title="${e(reason||"")}">${dot(signal)}${name}<strong class="${signal}">${e(text)}</strong></div>`;
   const count=model.prodItems.length;
-  if (hasAzure()) {
+  const snapshots=snapshotsOnly();
+  $("environments").hidden=$("refresh").hidden=$("auto").closest("label").hidden=snapshots;
+  $("unbound").hidden=cloud || !snapshots;
+  $("branchLabel").textContent=snapshots?"设备分支":pages.mine;
+  if (snapshots) {
+    $("environments").replaceChildren();
+  } else if (hasAzure()) {
     const vm=model.azure?.qa||{}, prod=model.azure?.prod||{};
     const current=vm.sourceSha && vm.sourceSha===model.qa?.sha;
     $("environments").innerHTML=
@@ -164,9 +237,10 @@ function renderSidebar() {
   }
   const counts={requirements:reqCount("open"),mine:model.myUnmergedBranches.filter(b=>b.status!=="archived").length,
     prod:count, preview:vms().length,team:model.teamUnmergedBranches.length};
+  if (snapshots) counts.mine=model.crossDeviceBranches?.length||0;
   nav.forEach(btn=>{
     const name=btn.dataset.view;
-    btn.hidden=name==="preview"&&!hasAzure();
+    btn.hidden=name==="preview"&&!hasAzure() || snapshots && ["team","prod"].includes(name);
     btn.setAttribute("aria-current",name===page?"page":"false");
     if (name!=="overview") btn.querySelector("span").textContent=counts[name];
   });
@@ -176,13 +250,16 @@ function renderSidebar() {
   $("issues").textContent=warnings.map(w=>w.replace(/\brg-[\w-]+/gi,"部分环境")).join("\n");
   delete $("stamp").dataset.offline;
   $("stamp").title="";
-  $("stamp").textContent=model.syncedAt?model.syncedAt.slice(5,10)+" "+model.syncedAt.slice(11,16)+" 已同步":"尚未同步";
+  const date=cloud?model.syncStatus?.lastSyncedAt:model.syncedAt;
+  $("stamp").hidden=snapshots&&!cloud;
+  $("stamp").textContent=date?shortTime(date)+(cloud?" 已更新":" 已同步"):"尚未同步";
+  if (!cloud) renderSyncStatus();
   renderRefresh();
-  $("heading").textContent=pages[page];
-  $("filter").hidden=page!=="mine";
+  $("heading").textContent=page==="mine"?$("branchLabel").textContent:pages[page];
+  $("filter").hidden=page!=="mine" || snapshots;
   $("searchBox").hidden=!["mine","team","requirements"].includes(page);
   const isReq=page==="requirements";
-  $("search").placeholder=isReq?"搜索需求或会话":"搜索功能或备注";
+  $("search").placeholder=isReq?"搜索需求或会话":snapshots?"搜索功能或设备":"搜索功能或备注";
   $("search").setAttribute("aria-label",$("search").placeholder);
   $("weekly").hidden=$("addReq").hidden=!isReq && page!=="overview";
   $("copy").querySelector("span").textContent=isReq?"导出清单":"复制摘要";
@@ -276,7 +353,7 @@ function reqList(query) {
     ${label}<span>${reqCount(key)}</span></button>`).join("");
   const rows=requirements().filter(r=>(reqFilter==="open"?unfinished(r):r.status===reqFilter) &&
     [r.id,r.title,r.requester,r.description,r.note,r.agent,r.sessionTitle,r.sessionId,r.branch,
-      ...(r.sessions||[]).flatMap(s=>[s.agent,s.sessionTitle,s.sessionId]),
+      ...(r.sessions||[]).flatMap(s=>[s.agent,s.sessionTitle,s.sessionId,s.deviceName]),
       stages[r.status],priorities[r.priority],r.branchStatus?.label].join(" ").toLowerCase().includes(query));
   const groups=reqFilter==="open"?["doing","todo","testing"]:[reqFilter];
   let list="";
@@ -293,13 +370,51 @@ function reqList(query) {
     (list||empty(query?"没有找到匹配的需求":"这里暂时没有需求"));
 }
 
+const devicePill=s=>s.deviceName?`<span class="devicePill" title="${e(s.deviceName)}">${e(s.deviceName)}</span>`:"";
+
+function deviceSection(id,title,symbol,rows) {
+  if (!rows.length) return "";
+  const expanded=$(id)?.open??true;
+  return `<details id="${id}" class="deviceSection" ${expanded?"open":""}>
+    <summary class="sectionHead"><h2>${icon(symbol)}${title}<small>${rows.length}</small></h2>${icon("right")}</summary>
+    <div>${rows.join("")}</div></details>`;
+}
+
+function snapshotList(query) {
+  const rows=[];
+  for (const branch of model.crossDeviceBranches||[]) {
+    const key=String(branch.key||branch.name||"");
+    const entry=model.entries?.[key]||model.entries?.[key.replace(/^origin\//,"")];
+    const title=entry?.summary || branch.summary || branch.latestSubject || key || "未命名分支";
+    if (![title,key,branch.deviceName].join(" ").toLowerCase().includes(query)) continue;
+    rows.push(`<div class="deviceRow">
+      <span class="title" title="${e(key)}">${e(title)}</span>${devicePill(branch)}
+      <span>领先 ${e(branch.aheadCount??0)} 次更新</span>
+      <time title="快照时间">${e(shortTime(branch.syncedAt))}</time></div>`);
+  }
+  return deviceSection("snapshots",snapshotsOnly()?"各设备分支快照":"其他电脑上的本地分支","branch",rows);
+}
+
+function recentList() {
+  const sessions=model.recentSessions||[];
+  if (!snapshotsOnly() && !sessions.some(s=>s.deviceName)) return "";
+  return deviceSection("recent","近期会话","clock",sessions.map(s=>`<div class="deviceRow">
+    <span class="title">${e(s.sessionTitle||"未命名会话")}</span>${devicePill(s)}
+    <span>${e(s.agent)}</span><time>${e(shortTime(s.updatedAt))}</time></div>`));
+}
+
 function renderList() {
   const mine=model.myUnmergedBranches, prod=model.prodItems;
   const query=$("search").value.trim().toLowerCase();
   const matches=b=>[b.latestSubject,b.summary,b.note,b.key,b.author,b.sha,...b.refs]
     .join(" ").toLowerCase().includes(query);
   let html=page==="overview"?reqOverview()+reminders():"";
-  if (page==="overview" || page==="mine") {
+  if (snapshotsOnly() && page==="overview") {
+    const items=requirements().filter(unfinished).sort((a,b)=>(b.updatedAt||"").localeCompare(a.updatedAt||""));
+    html+=section("进行中的需求","tasks",items,items.slice(0,5).map(reqRow).join(""),"requirements");
+  } else if (snapshotsOnly() && page==="mine") {
+    html=snapshotList(query);
+  } else if (page==="overview" || page==="mine") {
     for (const [status,label] of Object.entries(statuses)) {
       if (status==="archived" && (page==="overview"||$("hide").checked)) continue;
       const items=mine.filter(b=>b.status===status && matches(b));
@@ -308,6 +423,7 @@ function renderList() {
       html+=section(overview?"重点推进（待进测试）":label,status==="archived"?"inbox":status,items,
         items.map(branchRow).join(""),overview?"mine":"",status);
     }
+    if (page==="mine") html+=snapshotList(query);
     if (page==="overview") {
       const reminder=prod.filter(p=>!p.checked && releaseWarning(p)).map(p=>
         `<button class="risk" data-risk="${e(p.key)}">${icon("alert")}上线提醒 · ${e(p.note)}${icon("right")}</button>`).join("");
@@ -329,6 +445,7 @@ function renderList() {
     const rows=model.teamUnmergedBranches.filter(matches);
     if (rows.length) html=section("同事正在开发的功能","users",rows,rows.map(branchRow).join(""));
   }
+  if (page==="overview") html+=snapshotList("")+recentList();
   $("content").innerHTML=html||empty(query?"没有找到符合条件的功能":"暂无待处理内容");
 }
 
@@ -396,22 +513,22 @@ function machineDetail(vm) {
       ["核对时间",(vm.powerObservedAt||vm.observedAt)?.slice(0,19).replace("T"," ")]],b?.commits||[]);
 }
 
-const sessionKey=s=>JSON.stringify(s.sessionId?[s.sessionId]:[s.agent,s.sessionTitle]);
+const sessionKey=s=>JSON.stringify([s.deviceId||s.deviceName,...(s.sessionId?[s.sessionId]:[s.agent,s.sessionTitle])]);
 
 function recentPicker() {
   if (!model.recentSessions?.length) return "";
-  const options=model.recentSessions.map(s=>`<option value="${e(sessionKey(s))}">[${e(s.agent||"其他")}] ${e(s.sessionTitle||"未命名会话")} (${day(s.updatedAt)})</option>`);
+  const options=model.recentSessions.map(s=>`<option value="${e(sessionKey(s))}">${s.deviceName?`[${e(s.deviceName)}] `:""}[${e(s.agent||"其他")}] ${e(s.sessionTitle||"未命名会话")} (${day(s.updatedAt)})</option>`);
   return `<select id="recentSession" aria-label="从近期会话选择">
     <option value="">从近期会话选择…</option>${options.join("")}</select>`;
 }
 
 function sessionHistory(r) {
   const history=r.sessions||[];
-  if (!history.length || (history.length===1 && sessionKey(history[0])===sessionKey(r))) return "";
+  if (!history.length || (history.length===1 && !history[0].deviceName && sessionKey(history[0])===sessionKey(r))) return "";
   const rows=history.slice().reverse().map(s=>{
     const label=e(s.sessionTitle||"未命名会话");
     const copyId=s.sessionId?`<button data-history="${e(s.sessionId)}" title="复制会话 ID 或链接" aria-label="复制「${label}」的会话 ID">${icon("copy")}</button>`:"";
-    return `<li><span class="agentBadge">${e(s.agent||"其他")}</span><span title="${label}">${label}</span>
+    return `<li><span class="agentBadge">${e(s.agent||"其他")}</span><span title="${label}">${label}</span>${devicePill(s)}
       <time title="${e(s.linkedAt?.slice(0,10))}">${day(s.linkedAt)}</time>${copyId}</li>`;
   });
   return `<div class="sessionHistory"><h3>历史参与会话 (${history.length})</h3><ul>${rows.join("")}</ul></div>`;
@@ -426,6 +543,7 @@ function reqDetail(r) {
   const options=(values,current)=>Object.entries(values).map(([key,name])=>
     `<option value="${e(key)}" ${current===key?"selected":""}>${e(name)}</option>`).join("");
   const branches=new Map(allBranches().map(b=>[b.key,b.key]));
+  for (const b of model.crossDeviceBranches||[]) if (b.key) branches.set(b.key,b.key);
   if (r.branch) branches.set(r.branch,r.branch);
   const steps=Object.entries(stages).map(([key,label])=>
     `<button data-step="${key}" aria-pressed="${r.status===key}">${label}</button>`).join("");
@@ -484,7 +602,7 @@ function renderDrawer(reset=false) {
 
 function render() {
   if (!model?.projectId) return;
-  if (page==="preview" && !hasAzure()) {page="overview";selected=null}
+  if (page==="preview" && !hasAzure() || snapshotsOnly() && ["team","prod"].includes(page)) {page="overview";selected=null}
   renderSidebar();
   renderList();
   renderDrawer();
@@ -496,6 +614,7 @@ function select(kind,key) {
   if (selected) $("close").focus({preventScroll:true});
 }
 function navigate(name,stage="open") {
+  menu(false);
   page=name;selected=null;
   reqFilter=stage;
   $("search").value="";
@@ -503,7 +622,7 @@ function navigate(name,stage="open") {
   render();
 }
 function accept(next) {
-  if (next.projectId!==model.projectId || BigInt(next.versionToken)<BigInt(model.versionToken)) return false;
+  if (next.projectId!==model?.projectId || BigInt(next.versionToken)<BigInt(model.versionToken)) return false;
   model=next;
   render();
   return true;
@@ -526,7 +645,7 @@ function updateReq(id,fields,sessionBranch) {
         if (drafts.get(key)===value) drafts.delete(key);
       }
       if (accept(next)) toast("已保存");
-    } catch (error) {if (project===model.projectId) {render();report(error)}}
+    } catch (error) {if (project===model?.projectId) {render();report(error)}}
     finally {saving--}
   });
 }
@@ -540,7 +659,7 @@ async function deleteReq(r) {
     const next=await projectApi("requirements/delete",{id:r.id},project);
     for (const field of Object.keys(r)) drafts.delete(draftKey("req",r.id,field,project));
     if (accept(next)) toast("需求已删除");
-  } catch (error) {if (project===model.projectId) report(error)}
+  } catch (error) {if (project===model?.projectId) report(error)}
   finally {saving--}
 }
 
@@ -550,7 +669,7 @@ function kickoff(r) {
     sessionId:"<当前会话 ID 或链接>",branch:"<实际工作分支>"};
   const command=`python board_cli.py --project ${project.id} req-update ${r.id} --status doing --agent '${fields.agent}' --session-title '${fields.sessionTitle}' --session-id '${fields.sessionId}' --branch '${fields.branch}'`;
   return `请接手「${project.name}」的 ${r.id}「${r.title}」
-仓库路径　${project.repoPath}
+${project.repoPath?`仓库路径　${project.repoPath}`:"请在对应项目的本地仓库中工作。"}
 提出人　${r.requester||"未填写"}
 需求说明与验收点
 ${r.description||"未填写"}
@@ -571,23 +690,23 @@ async function save(kind,key,field,value) {
     const next=await projectApi((kind==="branch"?"branches":"prod")+"/annotate",{key,[field]:value});
     if (drafts.get(id)===value) drafts.delete(id);
     if (accept(next)) toast("已保存");
-  } catch (error) {if (project===model.projectId) {render();report(error)}}
+  } catch (error) {if (project===model?.projectId) {render();report(error)}}
   finally {saving--}
 }
 function renderRefresh() {
-  const busy=refreshing.has(model.projectId);
+  const busy=refreshing.has(model?.projectId);
   $("refresh").disabled=busy;
-  $("refresh").innerHTML=icon("refresh")+(busy?"刷新中…":"刷新状态");
+  $("refresh").innerHTML=icon("refresh")+(busy?"刷新中…":"刷新本地仓库");
 }
 async function refresh(remote=true) {
   const project=model?.projectId;
-  if (!project || refreshing.has(project)) return;
+  if (!project || snapshotsOnly() || refreshing.has(project)) return;
   refreshing.add(project);
   renderRefresh();
   try {
     const next=await projectApi("refresh",{fetch:remote,azure:remote&&hasAzure()});
     if (accept(next)) toast(next.warnings.length?"已刷新，部分状态需核对":"已刷新最新状态");
-  } catch (error) {if (project===model.projectId) report(error)}
+  } catch (error) {if (project===model?.projectId) report(error)}
   finally {
     refreshing.delete(project);
     renderRefresh();
@@ -597,12 +716,15 @@ async function refresh(remote=true) {
 async function poll() {
   const id=model?.projectId;
   const busy=()=>switching || saving || refreshing.has(id) || editing() || id!==model?.projectId ||
-    $("newReq").open || $("projectDialog").open;
+    !$("login").hidden || document.querySelector("dialog[open]");
   if (polling || busy()) return;
   polling=true;
   try {
     if (!model) {
-      await switchProject(localStorage.selectedProjectId,await api("projects"));
+      const status=await api("auth/status");
+      cloud=status.mode==="cloud";
+      if (cloud && !status.authenticated) return showLogin();
+      await loadBoard();
       return;
     }
     const health=await api("health");
@@ -747,7 +869,7 @@ $("detail").addEventListener("click",async event=>{
     if (button.dataset.history) return copy(button.dataset.history,"会话 ID");
     const project=model.projectId;
     await reqWrites;
-    if (model.projectId!==project) return;
+    if (model?.projectId!==project) return;
     const req=requirements().find(r=>r.id===b.id);
     if (!req) return;
     if (button.dataset.copy==="session") return req.sessionId?copy(req.sessionId,"会话信息"):toast("请先填写会话 ID 或链接");
@@ -762,6 +884,157 @@ $("close").onclick=$("shade").onclick=()=>select(null);
 document.addEventListener("keydown",event=>{
   if (event.key==="Escape"&&selected&&!document.querySelector("dialog[open]")) select(null);
 });
+
+function renderSyncStatus() {
+  const {enabled,projectSyncEnabled,lastSyncedAt,lastSyncError}=model.sync||{};
+  const active=enabled&&projectSyncEnabled;
+  const status=$("syncStatus");
+  const synced=active && lastSyncedAt;
+  const error=active && lastSyncError;
+  const stamp=shortTime(lastSyncedAt);
+  const today=new Date(lastSyncedAt).toDateString()===new Date().toDateString();
+  status.className=error?"warn":synced?"ok":"";
+  status.textContent=error?"同步异常":synced?"已同步 "+(today?stamp.slice(6):stamp.slice(0,5)):"仅本地";
+  $("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"云同步设置");
+}
+
+const syncForm=$("syncForm"), syncDialog=$("syncDialog");
+const projectSwitches=()=>$("syncProjects").querySelectorAll("input");
+const syncOptions=()=>({enabled:$("syncEnabled").checked,deviceName:$("deviceName").value.trim(),
+  serverUrl:$("serverUrl").value.trim(),token:$("syncToken").value.trim()});
+let syncBusy=false, syncDirty=false;
+
+function syncMessage(text="",error=false) {
+  $("syncMessage").textContent=text;
+  $("syncMessage").classList.toggle("error",error);
+  $("syncMessage").hidden=!text;
+}
+
+async function syncAction(message,work) {
+  if (syncBusy) return;
+  syncBusy=true;
+  syncMessage(message);
+  for (const control of syncForm.elements) control.disabled=true;
+  try {
+    await work();
+  } catch (error) {
+    syncMessage(error instanceof TypeError?"无法连接，请检查网络后重试。":error.message,true);
+  } finally {
+    syncBusy=false;
+    for (const control of syncForm.elements) control.disabled=false;
+  }
+}
+
+function privacyLabels() {
+  for (const input of projectSwitches()) {
+    const label=input.previousElementSibling;
+    const active=$("syncEnabled").checked && input.checked;
+    label.textContent=active?"已开启云同步":"仅本地，不上传";
+    label.classList.toggle("ok",active);
+  }
+}
+
+function fillSync({sync,projects}) {
+  syncDirty=false;
+  model.sync=sync;
+  renderSyncStatus();
+  $("syncEnabled").checked=sync.enabled;
+  $("deviceName").value=sync.deviceName;
+  $("serverUrl").value=sync.serverUrl;
+  $("syncToken").value="";
+  $("syncToken").placeholder=sync.hasToken?"已保存（留空保持不变）":"输入访问令牌";
+  $("syncProjects").innerHTML=projects.map(project=>`<label class="timer projectToggle">
+    <strong>${e(project.name)}</strong><small></small>
+    <input value="${e(project.id)}" type="checkbox" role="switch" ${project.syncEnabled?"checked":""}><span></span>
+    </label>`).join("")||"<p>还没有本地项目，可从云端导入。</p>";
+  privacyLabels();
+}
+
+function syncConfig(body) {
+  return model.projectId?projectApi("sync/config",body):api("sync/config",body);
+}
+
+async function openSync() {
+  if (cloud || syncBusy || syncDialog.open) return;
+  try {
+    const project=model.projectId;
+    const settings=await syncConfig();
+    if (project!==model?.projectId || syncDialog.open) return;
+    fillSync(settings);
+    const error=settings.sync.projectSyncEnabled && settings.sync.enabled && settings.sync.lastSyncError;
+    syncMessage(error||"",true);
+    $("importPanel").open=false;
+    $("remoteProjects").replaceChildren();
+    syncDialog.showModal();
+  } catch (error) {report(error)}
+}
+
+async function remoteProjects() {
+  const list=$("remoteProjects");
+  if (syncDirty || !model.sync.enabled) {
+    list.textContent="请先启用云同步并保存设置。";
+    return;
+  }
+  list.textContent="正在读取云端项目…";
+  const result=await api("sync/remote-projects");
+  if (!result.ok) {
+    list.textContent=result.error;
+    return;
+  }
+  const existing=new Set(catalog.projects.map(p=>p.id));
+  list.innerHTML=result.projects.map(p=>`<div class="remoteRow">
+    <strong>${e(p.name||p.id)}</strong><span>${e(p.requirementCount??0)} 条需求</span>
+    ${existing.has(p.id)?"<small>本机已有</small>":`<button class="outlined" type="button" data-import="${e(p.id)}">导入到本机</button>`}
+    </div>`).join("")||"云端暂无项目。";
+}
+
+$("firstSync").onclick=$("syncSettings").onclick=openSync;
+$("closeSync").onclick=()=>syncDialog.close();
+syncDialog.oncancel=event=>{ if (syncBusy) event.preventDefault() };
+syncDialog.onclose=()=>{$("syncToken").value=""};
+syncForm.oninput=()=>{
+  syncDirty=true;
+  syncMessage();
+  privacyLabels();
+  if ($("importPanel").open) $("remoteProjects").textContent="请先保存设置。";
+};
+$("testSync").onclick=()=>syncAction("正在测试连接…",async()=>{
+  const result=await api("sync/test",{sync:syncOptions()});
+  syncMessage(result.ok?`连接成功，云端共有 ${result.projectCount} 个项目。`:result.error,!result.ok);
+});
+syncForm.onsubmit=event=>{
+  event.preventDefault();
+  syncAction("正在保存…",async()=>{
+    const projects=Array.from(projectSwitches(),input=>({id:input.value,syncEnabled:input.checked}));
+    fillSync(await syncConfig({sync:syncOptions(),projects}));
+    syncMessage("已保存设置。");
+    if ($("importPanel").open) await remoteProjects();
+  });
+};
+$("syncNow").onclick=()=>syncAction("正在同步已开启的项目…",async()=>{
+  if (syncDirty) throw new Error("请先保存设置，再同步。");
+  if (!model.sync.enabled || !Array.from(projectSwitches()).some(input=>input.checked))
+    throw new Error("请先启用云同步并选择项目。");
+  const result=await api("sync/now",{all:true});
+  if (model.projectId) accept(await projectApi("state"));
+  const failure=result.results?.find(row=>!row.ok);
+  syncMessage(result.ok?"已完成同步。":result.error||failure?.error||"部分项目未能同步。",!result.ok);
+});
+$("importPanel").ontoggle=()=>{
+  if ($("importPanel").open) syncAction("",remoteProjects);
+};
+$("remoteProjects").onclick=event=>{
+  const id=event.target.closest("[data-import]")?.dataset.import;
+  if (!id || syncDirty) return;
+  syncAction("正在导入…",async()=>{
+    const result=await api("sync/import",{projectId:id});
+    if (!result.ok) throw new Error(result.error);
+    await switchProject(id,await api("projects"));
+    fillSync(await syncConfig());
+    syncMessage("已导入到本机，可在项目列表中切换。");
+    await remoteProjects();
+  });
+};
 
 const projectDialog=$("projectDialog"), projectForm=$("projectForm");
 $("projectSelect").onchange=event=>switchProject(event.target.value).catch(report);
@@ -800,6 +1073,7 @@ async function manageProject(action) {
     if (action==="add") {
       const added=await api("projects/add",{
         ...(values.id?{id:values.id}:{}),
+        syncEnabled:fields.syncEnabled.checked,
         repoPath,name:values.name.trim(),qaBranch:values.qaBranch.trim(),mainBranch:values.mainBranch.trim(),
         ownerAuthors:values.ownerAuthors.split(/[,，]/).map(name=>name.trim()).filter(Boolean)
       });
@@ -864,7 +1138,7 @@ form.onsubmit=async event=>{
   saving++;
   try {
     const next=await projectApi("requirements/create",data);
-    if (next.projectId!==model.projectId) return;
+    if (next.projectId!==model?.projectId) return;
     $("newReq").close();
     accept(next);
     if (page==="requirements") navigate("requirements");
