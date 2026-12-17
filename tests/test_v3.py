@@ -338,7 +338,10 @@ class ClientTests(Sandbox):
         for bad in ("3.4", "03.1.1", "3.1.1-01", "3.4.5/"):
             self.assertRaises(ValueError, updater.semver, bad)
         for filename in ("package.json", "package-lock.json"):
-            self.assertEqual(json.loads((ROOT / "desktop" / filename).read_text(encoding="utf-8"))["version"], APP_VERSION)
+            package = json.loads((ROOT / "desktop" / filename).read_text(encoding="utf-8"))
+            self.assertEqual(package["version"], APP_VERSION)
+            if filename == "package-lock.json":
+                self.assertEqual(package["packages"][""]["version"], APP_VERSION)
         response = mcp_server.dispatch(dict(jsonrpc="2.0", id=1, method="initialize"))
         self.assertEqual(response["result"]["serverInfo"]["version"], APP_VERSION)
 
@@ -362,6 +365,10 @@ class ClientTests(Sandbox):
             status = self.request(app, "ai/connect", {})
             self.assertTrue(all(c["connected"] and c["upToDate"] for c in status["clients"]))
             self.assertIn("release-board", status["prompt"])
+        command = dict(command=server.mcp_info(self.local)["pythonPath"],
+                       args=[str(ROOT / "mcp_server.py"), "--data-dir", str(self.local)])
+        expected = dict(t3=dict(enabled=True, transport=dict(type="stdio", **command, env=[])),
+                        codex=command, claude=dict(type="stdio", **command))
         for key, path in paths.items():
             self.assertEqual(path.with_name(path.name + ".bak").read_bytes(), originals[key])
             if key == "codex":
@@ -372,10 +379,38 @@ class ClientTests(Sandbox):
                 config = json.loads(path.read_bytes())
                 spec = config["mcpServers"].pop("release-board")
                 self.assertEqual(config, prior)
-                self.assertEqual(spec.get("type") if key == "claude" else spec.get("enabled"),
-                                 "stdio" if key == "claude" else True)
-            self.assertEqual(spec["args"], [str(ROOT / "mcp_server.py"), "--data-dir", str(self.local)])
+            self.assertEqual(spec, expected[key])
         self.request(app, "ai/connect", dict(clients=["../bad"]), status=400)
+
+    def test_t3_transport_detection_and_reconnect(self):
+        path = ai_connect.config_paths()["t3"]
+        path.parent.mkdir(parents=True)
+        info = server.mcp_info(self.local)
+        command = dict(command=info["pythonPath"], args=[info["scriptPath"], "--data-dir", str(self.local)])
+        env = [dict(key="EXAMPLE", value="keep")]
+        transport = dict(type="stdio", **command, env=env)
+        for entry, connected, current, expected_env in (
+            (dict(enabled=True, transport=transport), True, True, env),
+            (dict(enabled=True, **command), True, False, []),
+            (dict(enabled=True, transport=dict(transport, command="old")), True, False, env),
+            (dict(enabled=True, transport=dict(transport, args=[])), True, False, env),
+            (dict(enabled=False, transport=transport), False, False, env),
+            (dict(enabled=1, transport=transport), False, False, env),
+            (dict(transport=transport), False, False, env),
+            (dict(enabled=True, transport=dict(transport, type="http")), False, False, env),
+            (dict(enabled=True, transport=[]), False, False, []),
+            (None, False, False, []),
+        ):
+            with self.subTest(entry=entry):
+                write_json(path, dict(mcpServers={"release-board": entry}))
+                rows = ai_connect.clients(self.local, info)["clients"]
+                row = next(c for c in rows if c["id"] == "t3")
+                self.assertEqual((row["connected"], row["upToDate"]), (connected, current))
+                self.assertNotIn("EXAMPLE", json.dumps(row))
+                result = ai_connect.connect(self.local, info, ["t3"])
+                self.assertTrue(next(c for c in result["clients"] if c["id"] == "t3")["upToDate"])
+                written = json.loads(path.read_bytes())["mcpServers"]["release-board"]
+                self.assertEqual(written, dict(enabled=True, transport=dict(transport, env=expected_env)))
 
     def test_codex_append_preserves_existing_tables_and_backup_on_failure(self):
         path = ai_connect.config_paths()["codex"]

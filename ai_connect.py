@@ -28,10 +28,15 @@ def config_paths(home=None):
 def _definition(client, info, root):
     spec = dict(command=info["pythonPath"], args=[info["scriptPath"], "--data-dir", str(root)])
     if client == "t3":
-        spec["enabled"] = True
+        return dict(enabled=True, transport=dict(type="stdio", **spec, env=[]))
     if client == "claude":
         spec["type"] = "stdio"
     return spec
+
+
+def _t3_transport(entry):
+    transport = entry.get("transport") if isinstance(entry, dict) else None
+    return transport if isinstance(transport, dict) else {}
 
 
 def _configuration(client, path):
@@ -57,11 +62,20 @@ def clients(root, info, *, home=None):
             current = _configuration(client, path)[3].get(SERVER)
         except (ValueError, OSError, RecursionError):
             current = None
-        connected = isinstance(current, dict) and current.get("enabled", True) is True
         spec = _definition(client, info, root)
+        if client == "t3":
+            transport = _t3_transport(current)
+            stdio = transport.get("type") == "stdio"
+            enabled = isinstance(current, dict) and current.get("enabled") is True
+            # Legacy flat entries need reconnecting. The user's env does not affect command matching.
+            connected = enabled and (stdio or bool(current.get("command")))
+            up_to_date = (enabled and stdio and transport.get("command") == spec["transport"]["command"]
+                          and transport.get("args") == spec["transport"]["args"])
+        else:
+            connected = isinstance(current, dict) and current.get("enabled", True) is True
+            up_to_date = connected and all(current.get(k) == v for k, v in spec.items())
         result.append(dict(id=client, name=CLIENTS[client], installed=installed, connected=connected,
-                           upToDate=connected and all(current.get(k) == v for k, v in spec.items()),
-                           configPath=str(path)))
+                           upToDate=up_to_date, configPath=str(path)))
     return dict(ok=True, clients=result, prompt=info["prompt"])
 
 
@@ -103,7 +117,10 @@ def connect(root, info, selected=None, *, home=None):
             path = paths[client]
             try:
                 original, text, value, servers = _configuration(client, path)
-                spec = servers[SERVER] = _definition(client, info, root)
+                spec = _definition(client, info, root)
+                if client == "t3":
+                    spec["transport"]["env"] = _t3_transport(servers.get(SERVER)).get("env") or []
+                servers[SERVER] = spec
                 result = (_codex_text(text, value, spec) if client == "codex"
                           else json.dumps(value, ensure_ascii=False, indent=2) + "\n")
             except (ValueError, OSError, RecursionError):

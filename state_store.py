@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import scanner
 from scanner import safe
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 ROOT = Path(__file__).resolve().parent
 
 
