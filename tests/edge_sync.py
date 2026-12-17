@@ -7,6 +7,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ import sync_server
 from state_store import ROOT, Board, load_config, write_json
 from sync_engine import login, sync_project
 from tests.edge import edge
+from tests.test_cloud_sync import Portal
 from tests.test_release_board import facts
 
 
@@ -73,7 +75,7 @@ def sample(root, remote, credentials):
     return desktop
 
 
-def exercise(page, local, remote, credentials, screenshots, fresh, blank, desktop_setup, new_server):
+def controls(page, screenshots):
     errors, requests = [], []
 
     def observe(method, params):
@@ -130,14 +132,17 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
         js("""(async()=>{await document.fonts.ready;await Promise.all(document.getAnimations()
            .filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})))})()""")
         overflow = js("""['html','body','.sidebar','main','header','#tools','#content','#drawer','#onboarding','#welcomeLocal',
-          '#detail','#syncDialog','#newReq','#login','#loginForm'].filter(s=>
+          '#detail','#syncDialog','#newReq','#login','#loginForm','#authorization','.waiting','.browserWait'].filter(s=>
             visible(s) && one(s).scrollWidth>one(s).clientWidth)""")
-        vertical = js("""['#login','#loginForm','#welcomeCloud','#syncDialog','#passwordDialog'].filter(s=>
+        vertical = js("""['#login','#loginForm','#welcomeCloud','#syncDialog','#passwordDialog','#authorization',
+          '.waiting','.onboarding main','.browserWait'].filter(s=>
             visible(s) && one(s).scrollHeight>one(s).clientHeight)""")
         assert not overflow and not vertical and not errors, (name, overflow, vertical, errors)
         clipped = js("""[...document.querySelectorAll(
-            '#devices time,#syncActions button,#accountHeader button,#loginForm .label,#loginForm button'
+            '#devices time,#syncActions button,#accountHeader button,#loginForm .label,#loginForm button,#portalLogin,'+
+            '#authorization button,.browserWait button,.matchingCode,.browserLogin,#approveDevice,#approveAccount'
         )].filter(el=>el.getClientRects().length && (el.scrollWidth>el.clientWidth+1 ||
+            el.getBoundingClientRect().left<0 || el.getBoundingClientRect().right>innerWidth ||
             el.getBoundingClientRect().bottom>innerHeight || el.getBoundingClientRect().top<0)).map(el=>el.outerHTML)""")
         assert not clipped, clipped
         if name and screenshots:
@@ -150,6 +155,14 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
     def desktop(width=1160, height=760):
         page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
 
+    return SimpleNamespace(js=js, until=until, click=click, fill=fill, layout=layout, desktop=desktop, mobile=mobile,
+                           requests=requests, errors=errors)
+
+
+def exercise(page, local, remote, credentials, screenshots, fresh, blank, desktop_setup, new_server):
+    ui = controls(page, screenshots)
+    js, until, click, fill = ui.js, ui.until, ui.click, ui.fill
+    layout, desktop, mobile, requests = ui.layout, ui.desktop, ui.mobile, ui.requests
     desktop()
     page.open(blank)
     until("visible('#loginConfirm') && one('#loginHeading').textContent==='创建你的云端账号'")
@@ -181,9 +194,11 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
     assert not js("one('[name=syncEnabled]').checked")
     click("#cancelProject")
     click("#titleSync")
-    until("visible('#syncLogin') && visible('#copyMcp')")
+    until("visible('#syncFields .browserLogin') && visible('#copyMcp')")
     desktop(860, 560)
     layout("desktop-login-modal")
+    click("#syncFields .passwordToggle")
+    layout("desktop-password-modal")
     click("#syncMode")
     layout("desktop-setup-modal")
     desktop()
@@ -232,7 +247,8 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
 
     desktop(860, 560)
     page.open(fresh + "?desktopPreview=1")
-    until("visible('#connectSubmit') && !visible('.sidebar')")
+    until("visible('#connectFields .browserLogin') && !visible('.sidebar')")
+    click("#connectFields .passwordToggle")
     fill("#connectFields [name=serverUrl]", remote)
     fill("#connectFields [name=username]", credentials["username"])
     fill("#connectFields [name=password]", credentials["password"])
@@ -242,7 +258,7 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
     click("#syncSettings")
     until("visible('#copyMcp') && visible('#signOut')")
     click("#signOut")
-    until("visible('#syncLogin') && visible('#copyMcp')")
+    until("visible('#syncFields .browserLogin') && visible('#copyMcp')")
     assert js("one('#projectSelect').options.length===2")
     click("#closeSync")
 
@@ -313,6 +329,7 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
     layout()
     desktop(860, 560)
     page.open(desktop_setup + "?desktopPreview=1")
+    click("#connectFields .passwordToggle")
     click("#connectMode")
     fill("#connectFields [name=serverUrl]", new_server)
     fill("#connectFields [name=username]", credentials["username"])
@@ -324,12 +341,138 @@ def exercise(page, local, remote, credentials, screenshots, fresh, blank, deskto
     click("#openAccount")
     until("visible('#accountName') && visible('#importPanel')")
     click("#signOut")
-    until("visible('#syncLogin')")
+    until("visible('#syncFields .browserLogin')")
     click("#closeSync")
-    until("visible('#connectSubmit') && !visible('#connectedWelcome')")
+    until("visible('#connectFields .browserLogin') && !visible('#connectedWelcome')")
     layout()
     assert not any(path == "/api/refresh" for path, _ in requests), "Unexpected Git refresh"
     print(f"{len(requests)} responses, no browser errors or unexpected failures.")
+
+
+def browser_login(desktop_page, web_page, local, cloud, portal, screenshots):
+    # Only the Electron shell bridge is simulated. The second Edge profile receives exactly the URL it opened.
+    app, web = controls(desktop_page, screenshots), controls(web_page, screenshots)
+    desktop_page.call("Page.addScriptToEvaluateOnNewDocument", source="""
+        window.opened = [];
+        window.releaseBoardDesktop = {isElectron:true, openExternal:url=>{opened.push(url);return true}};
+    """)
+    app.desktop(860, 560)
+    desktop_page.open(local)
+    app.until("visible('#connectFields .serverHint') && visible('#connectFields .browserLogin')")
+    assert not app.js("visible('#connectFields [name=serverUrl]') || visible('#connectSubmit')")
+    app.click("#connectFields .browserLogin")
+    app.until("visible('#connectFields .browserWait') && opened.length===1")
+    app.click("#connectFields .reopenBrowser")
+    assert app.js("opened.length===2 && opened[0]===opened[1]")
+    app.click("#connectFields .cancelBrowser")
+    app.until("visible('#connectFields .browserLogin')")
+    app.click("#titleSync")
+    app.click("#syncFields .browserLogin")
+    app.until("visible('#syncFields .browserWait') && opened.length===3")
+    app.layout("desktop-dialog-waiting-860x560")
+    app.click("#closeSync")
+    app.until("!visible('#syncDialog') && !one('#titleSync').disabled")
+
+    web.desktop()
+    web_page.open(cloud)
+    web.until("visible('#portalLogin') && visible('#loginSubtitle')")
+    assert web.js("one('#portalLogin').href") == portal.env["EXTERNAL_AUTH_LOGIN_URL"]
+    web.layout("cloud-external-login")
+    web_page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    web.layout("cloud-external-login-390")
+
+    # Login with a pending request must preserve its URL and lead to a decision, including denial.
+    app.click("#connectFields .browserLogin")
+    app.until("visible('#connectFields .browserWait') && opened.length===4")
+    url = app.js("opened.at(-1)")
+    assert url.startswith(cloud + "?authorize=") and "pollSecret" not in url
+    web_page.open(url)
+    web.until("visible('#loginContext') && visible('#portalLogin')")
+    web.layout("cloud-external-context-390")
+    web.fill("#loginUsername", "Demo")
+    web.fill("#loginPassword", portal.password)
+    web.click("#loginButton")
+    web.until("visible('#denyDeviceLogin')")
+    assert web.js("location.href") == url
+    web.click("#denyDeviceLogin")
+    web.until("one('#authHeading').innerText.includes('已拒绝')")
+    app.until("visible('#connectError') && one('#connectError').textContent.includes('拒绝')")
+    assert not app.js("visible('.browserWait')")
+
+    # Reuse the portal cookie without entering a password on either device.
+    portal.calls.clear()
+    app.click("#connectFields .browserLogin")
+    app.until("visible('#connectFields .browserWait') && opened.length===5")
+    app.layout("desktop-waiting-860x560")
+    code = app.js("one('#connectFields .matchingCode strong').textContent")
+    web_page.open(app.js("opened.at(-1)"))
+    web.until("visible('#approveDeviceLogin')")
+    assert web.js("one('#approveCode').textContent") == code
+    assert web.js("one('#approveDevice').textContent==='开发笔记本' && one('#approveAccount').textContent==='账号：Demo'")
+    assert not web.js("visible('#loginForm')")
+    web.layout("cloud-approval-390")
+    web.desktop()
+    web.layout("cloud-approval")
+    web.click("#approveDeviceLogin")
+    web.until("visible('#enterBoard') && one('#authHeading').textContent==='已授权「开发笔记本」登录'")
+    web.layout("cloud-approved")
+    app.until("visible('#syncSettings') && one('#toast').innerText.includes('已通过网页登录为 Demo')")
+    assert app.js("one('#projectSelect').value==='demo' && !visible('#onboarding')")
+    assert not any(p == "/api/auth/login" for p, _ in portal.calls)
+    app.click("#titleSync")
+    app.until("visible('#accountHeader') && visible('#devicesPanel')")
+    app.click("#devicesPanel summary")
+    app.until("one('#devices').innerText.includes('当前设备')")
+    assert not app.js("visible('#changePassword')")
+    web.click("#enterBoard")
+    web.until("visible('#accountSettings') && !location.search.includes('authorize')")
+    web.click("#accountSettings")
+    web.until("visible('[data-revoke]')")
+    assert not web.js("visible('#changePassword')")
+    web.click("#closeSync")
+
+    # Reconnect from the settings dialog with projects already present.
+    app.click("#signOut")
+    app.click("#syncFields .browserLogin")
+    app.until("visible('#syncFields .browserWait') && opened.length===6")
+    web_page.open(app.js("opened.at(-1)"))
+    web.click("#approveDeviceLogin")
+    web.until("visible('#enterBoard')")
+    app.until("!visible('#syncDialog') && one('#titleSyncLabel').innerText.includes('已登录')")
+    assert app.js("one('#projectSelect').value==='demo' && visible('#toast')")
+    assert not any(p == "/api/auth/login" for p, _ in portal.calls)
+    web_page.open(cloud + "?authorize=invalid")
+    web.until("visible('#enterBoard') && one('#authHeading').innerText.includes('过期')")
+    web.layout("cloud-invalid")
+
+    pair = portal.sign_in(portal.users["Member"])
+    web_page.call("Network.setCookie", url=cloud, name=pair.split("=")[0], value=pair.split("=")[1], path="/")
+    web_page.open(cloud)
+    web.until("visible('#switchAccount') && one('#authHeading').textContent==='当前主站账号无权访问此看板'")
+    web.layout("cloud-forbidden")
+    web.click("#switchAccount")
+    web.until("visible('#portalLogin') && visible('#loginUsername')")
+    assert pair not in portal.sessions
+    assert not app.errors and not web.errors, (app.errors, web.errors)
+    print(f"Browser login, cancellation, denial, approval, portal roles and sync OK. "
+          f"{len(app.requests)+len(web.requests)} responses, no console errors or overflow.")
+
+
+def verify_browser_login(root, screenshots):
+    portal = Portal()
+    with serving(portal), patch.dict(os.environ, portal.env), patch("state_store.ROOT", root):
+        cloud = sync_server.create_server("127.0.0.1", 0, data_dir=root / "external", cookie_secure=False)
+        cloud.store.create(dict(id="demo", name="示例项目"))
+        desktop = root / "browser-login"
+        desktop.mkdir()
+        write_json(desktop / "config.json", dict(projects=[], sync=dict(deviceName="开发笔记本")))
+        local = server.create_server(root=desktop, port=0)
+        with (serving(cloud) as remote, serving(local) as client, edge(root / "desktop-profile") as app,
+              edge(root / "web-profile") as web):
+            write_json(root / "defaults.json", dict(defaultServerUrl=remote))
+            browser_login(app, web, client, remote, portal, screenshots)
+            assert local.pending_browser_login is None
+            assert load_config(desktop)["sync"]["username"] == "Demo"
 
 
 def main():
@@ -341,7 +484,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-") as directory:
         root = Path(directory)
         credentials = dict(username="Demo", password=secrets.token_urlsafe())
-        with patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN=""):
+        with patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN="", EXTERNAL_AUTH_BASE_URL=""):
             cloud = sync_server.create_server("127.0.0.1", 0, data_dir=root / "cloud", cookie_secure=False)
             empty = sync_server.create_server("127.0.0.1", 0, data_dir=root / "empty", cookie_secure=False)
             private = sync_server.create_server("127.0.0.1", 0, data_dir=root / "private-cloud", cookie_secure=False)
@@ -358,6 +501,7 @@ def main():
                 assert len(load_config(fresh)["projects"]) == 2
                 assert [p["syncEnabled"] for p in load_config(desktop)["projects"]] == [True, False, True]
                 assert {p["id"] for p in cloud.store.projects()} == {"docs", "reports"}
+        verify_browser_login(root, screenshots)
 
 
 if __name__ == "__main__":

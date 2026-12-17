@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -10,9 +11,9 @@ from scanner import ScanError, detect_project
 from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, default_data_root,
                          empty_state, load_config, project_list, public_sync, remove_project, render,
                          render_requirements, render_weekly_report, safe, view)
-from sync_engine import (BackgroundSync, SyncClient, expire_session, import_remote_project, list_remote_projects,
-                         login, logout, save_sync_config, server_status, sync_all, sync_config, sync_project,
-                         test_connection, updated_options)
+from sync_engine import (BackgroundSync, SyncClient, cancel_browser_login, expire_session, import_remote_project,
+                         list_remote_projects, login, logout, poll_browser_login, save_sync_config, server_status,
+                         start_browser_login, sync_all, sync_config, sync_project, test_connection, updated_options)
 
 STATIC = {
     "/": ("static/index.html", "text/html; charset=utf-8"),
@@ -44,7 +45,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, data, status=200, content_type="application/json; charset=utf-8", *, cookie=None):
+    def reply(self, data, status=200, content_type="application/json; charset=utf-8", *, cookies=()):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -53,7 +54,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        if cookie:
+        for cookie in cookies:
             self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
                          "object-src 'none'; base-uri 'none'; form-action 'none'")
@@ -141,6 +142,14 @@ class Handler(BaseHandler):
             body = json.loads(self.rfile.read(size).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象。")
+            if route == "/api/sync/browser-login/start":
+                return self.sync_reply(start_browser_login(self.server, body))
+            if route == "/api/sync/browser-login/poll":
+                return self.sync_reply(poll_browser_login(self.server, body))
+            if route == "/api/sync/browser-login/cancel":
+                return self.reply(cancel_browser_login(self.server, body.get("loginId")))
+            if route in ("/api/sync/login", "/api/sync/setup", "/api/sync/logout"):
+                cancel_browser_login(self.server)
             if route in ("/api/sync/login", "/api/sync/setup"):
                 return self.sync_reply(login(root, body, setup=route == "/api/sync/setup"))
             if route == "/api/sync/logout":
@@ -242,6 +251,8 @@ def create_server(board=None, port=None, *, root=None):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.root = root
     server.cloud = BackgroundSync()
+    server.pending_browser_login = None
+    server.browser_login_lock = threading.Lock()
     # Only an explicitly injected in-memory board needs a fallback configuration.
     server.settings = settings if board and not (root / "config.json").is_file() else None
     return server
@@ -250,7 +261,6 @@ def create_server(board=None, port=None, *, root=None):
 def watch_installer_stop(server):
     """Let a per-user Windows upgrade drain HTTP requests without exposing a stop API."""
     import ctypes
-    import threading
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateEventW.restype = ctypes.c_void_p

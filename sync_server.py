@@ -6,22 +6,29 @@ import mimetypes
 import os
 import re
 import secrets
+import threading
 import time
+from http.client import HTTPException
 from http.cookies import CookieError, SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 import scanner
 from server import BaseHandler, STATIC
 from state_store import (ROOT, Busy, annotate_entry, append_requirement, delete_requirement, edit_requirement,
                          empty_state, exclusive, find_requirement, normalize_config, render, render_requirements,
                          render_weekly_report, validate_project_id, view, write_json)
-from sync_engine import (MAX_BYTES, board_state, merge_project_state, scrub_project_payload, select,
+from sync_engine import (MAX_BYTES, NoRedirect, board_state, merge_project_state, scrub_project_payload, select,
                          validate_payload)
 
 SESSION_TTL = 30 * 24 * 3600
 DEVICE_TTL = 90 * 24 * 3600
+BROWSER_LOGIN_TTL = 300
+MAX_BROWSER_LOGINS = 256
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 COOKIE = "board_session"
 SYNC_PREFIX = "/api/sync/project/"
 
@@ -70,9 +77,111 @@ def device_field(value, default):
     return value.strip() or default
 
 
+def external_url(key, *, public=False):
+    value = os.environ.get(key, "").strip()
+    if not value:
+        return ""
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.port == 0 or url.netloc.endswith(":") or "%" in url.netloc
+                or re.search(r"[\s\\\x00-\x1f\x7f]", value)
+                or not public and ("?" in value or "#" in value or not value.isascii())):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"{key} must be an HTTP(S) URL without credentials.") from None
+    return value if public else value.rstrip("/")
+
+
+def valid_identity(name):
+    return isinstance(name, str) and bool(name.strip()) and not re.search(r"[\x00-\x1f\ud800-\udfff]", name)
+
+
+class ExternalAuth:
+    """Delegate only the configured cookie and login fields to one trusted portal."""
+    def __init__(self, base):
+        self.base = base
+        self.cookie = os.environ.get("EXTERNAL_AUTH_COOKIE", "").strip() or "session"
+        if not re.fullmatch(r"[!#$%&'*+\-.^_\x60|~0-9a-zA-Z]+", self.cookie):
+            raise ValueError("EXTERNAL_AUTH_COOKIE must be a cookie name.")
+        self.login_url = external_url("EXTERNAL_AUTH_LOGIN_URL", public=True) or None
+        self.roles = {v.strip().casefold() for v in os.environ.get("EXTERNAL_AUTH_ALLOWED_ROLES", "").split(",")
+                      if v.strip()}
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def allowed(self, user):
+        return not self.roles or user.get("role", "").casefold() in self.roles
+
+    def cookie_pair(self, header):
+        # Preserve the original encoding. Never forward a second cookie or control characters.
+        for part in header.split(";"):
+            key, sep, value = part.strip().partition("=")
+            raw = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+            if key == self.cookie and sep and re.fullmatch(r'[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+', raw):
+                return key + "=" + value
+        return None
+
+    def request(self, action, *, cookie=None, body=None):
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        if cookie:
+            headers["Cookie"] = cookie
+        data = json.dumps(body).encode() if body is not None else None
+        req = Request(self.base + "/api/auth/" + action, data=data, headers=headers)
+        cookies = []
+        try:
+            with self.opener.open(req, timeout=5) as res:
+                cookies = [h for h in res.headers.get_all("Set-Cookie", [])
+                           if h.startswith(self.cookie + "=") and not re.search(r"[\x00-\x1f\x7f]", h)]
+                if action == "logout":
+                    return None, cookies
+                if res.status != 200:
+                    return None, cookies
+                raw = res.read(65537)
+                payload = json.loads(raw) if len(raw) <= 65536 else None
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 403 and action == "login":
+                raise AuthError(403, "当前账号无权访问此看板。") from None
+            return None, []
+        except (ValueError, RecursionError, HTTPException, OSError):
+            return None, cookies
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if (not isinstance(user, dict) or not valid_identity(user.get("username"))
+                or user.get("status", "active") != "active"):
+            return None, cookies
+        name = user["username"].strip()
+        display = user.get("display_name")
+        return dict(username=name, displayName=display.strip() if valid_identity(display) else name,
+                    role=user["role"].strip() if valid_identity(user.get("role")) else ""), cookies
+
+    def logout(self, cookie):
+        _, cookies = self.request("logout", cookie=cookie, body={})
+        return cookies or [f"{self.cookie}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"]
+
+    def login(self, body):
+        name, password = body.get("username"), body.get("password")
+        if not valid_identity(name) or not isinstance(password, str) or not password:
+            raise AuthError(401, "账号或密码不正确。")
+        user, cookies = self.request("login", body=dict(username=name.strip(), password=password))
+        pairs = {self.cookie_pair(header.partition(";")[0]) for header in cookies}
+        pairs.discard(None)
+        if not user or not self.allowed(user) or body.get("issueToken"):
+            for pair in pairs:
+                self.logout(pair)
+        if user and not self.allowed(user):
+            raise AuthError(403, "当前账号无权访问此看板。")
+        if not user or (not pairs and not body.get("issueToken")):
+            raise AuthError(401, "账号或密码不正确。")
+        return user, [] if body.get("issueToken") else cookies
+
+
 class Account:
     """One transaction under the store lock. Reload even when another process owns the last write."""
-    def __init__(self, path, *, initialize=False):
+    def __init__(self, path, external=None, *, initialize=False):
+        self.external = external
+        self.name = self.display_name = None
+        self.role = ""
+        self.forbidden = False
         self.path = path
         self.now = int(time.time())
         if initialize and not path.exists():
@@ -85,6 +194,18 @@ class Account:
         self.current = None
         self.browser = None
         self.legacy = False
+        self.logins = self.data.setdefault("browserLogins", {})
+        expired = [key for key, t in self.logins.items() if t["expiresAt"] <= self.now
+                   or t.get("external", False) != bool(self.external)]
+        if expired:
+            # An approved device that never picked up its credentials cannot use the session.
+            unused = set()
+            for key in expired:
+                token = self.logins.pop(key)["token"]
+                if token:
+                    unused.add(hashlib.sha256(token.encode()).hexdigest())
+            self.sessions = [s for s in self.sessions if s["tokenHash"] not in unused]
+            self.save()
 
     def save(self):
         self.data.update(user=self.user, sessions=self.sessions, browsers=self.browsers)
@@ -92,7 +213,7 @@ class Account:
 
     def bootstrap(self):
         name, password = os.environ.get("ADMIN_USERNAME"), os.environ.get("ADMIN_PASSWORD")
-        if not self.user and name and password:
+        if not self.external and not self.user and name and password:
             try:
                 self.user = owner(name, password)
             except AuthError as exc:
@@ -115,19 +236,26 @@ class Account:
         message = f"{expiry}.{self.data['generation']}.{self.browser}"
         return message + "." + self.sign(message)
 
-    def authenticate(self, headers, fallback):
+    def authenticate(self, headers, fallback, upstream):
         values = headers.get_all("Authorization", [])
         if values:
             if len(values) != 1 or not values[0].startswith("Bearer "):
                 return False
             token = values[0][7:].encode()
-            if fallback and hmac.compare_digest(token, fallback.encode()):
+            if not self.external and fallback and hmac.compare_digest(token, fallback.encode()):
                 self.legacy = True
+                self.name = self.display_name = self.user and self.user["username"]
                 return True
             digest = hashlib.sha256(token).hexdigest()
             for session in self.sessions:
                 if hmac.compare_digest(digest, session["tokenHash"]):
+                    if session.get("external", False) != bool(self.external):
+                        return False
+                    if self.external and not self.external.allowed(session):
+                        return False
                     self.current = session
+                    self.name = session.get("username") or self.user["username"]
+                    self.display_name = self.name
                     # A local rename travels with the next authenticated request, including a device listing.
                     name = unquote(headers.get("X-Board-Device-Name", ""))
                     name = device_field(name, session["deviceName"])
@@ -136,6 +264,16 @@ class Account:
                         self.save()
                     return True
             return False
+        if self.external:
+            if not upstream:
+                return False
+            if not self.external.allowed(upstream):
+                self.forbidden = True
+                return False
+            self.name, self.display_name = upstream["username"], upstream["displayName"]
+            self.role = upstream["role"]
+            self.browser = True
+            return True
         try:
             jar = SimpleCookie(headers.get("Cookie", ""))
             message, signature = jar[COOKIE].value.rsplit(".", 1)
@@ -144,43 +282,106 @@ class Account:
                     and self.data["generation"] == int(generation)
                     and hmac.compare_digest(self.sign(message), signature)):
                 self.browser = nonce
+                self.name = self.display_name = self.user["username"]
                 return True
         except (CookieError, ValueError, TypeError, KeyError):
             pass
         return False
 
+    def owned(self, session):
+        return session.get("external", False) == bool(self.external) and (
+            not self.external or session["username"].casefold() == self.name.casefold())
+
     def revoke(self, session):
         self.sessions.remove(session)
         self.browsers.pop(session["browser"], None)
+        for key, ticket in list(self.logins.items()):
+            if ticket["token"] and hashlib.sha256(ticket["token"].encode()).hexdigest() == session["tokenHash"]:
+                del self.logins[key]
 
-    def login(self, body, setup):
+    def issue_device(self, body, *, browser=None):
+        device = device_field(body.get("deviceId", ""), secrets.token_hex(16))
+        name = device_field(body.get("deviceName", ""), "桌面设备")
+        for old in list(self.sessions):
+            if self.owned(old) and old["deviceId"] == device:
+                self.revoke(old)
+        token = "rbdev_" + secrets.token_urlsafe(32)
+        self.sessions.append(dict(id=secrets.token_hex(16), deviceId=device, deviceName=name, username=self.name,
+                                  tokenHash=hashlib.sha256(token.encode()).hexdigest(),
+                                  external=bool(self.external), role=self.role, browser=browser, createdAt=self.now,
+                                  lastSeenAt=self.now, expiresAt=self.now + DEVICE_TTL))
+        return token
+
+    def login(self, body, setup, upstream):
         password = body.get("password")
         if setup:
             if self.user:
                 raise AuthError(409, "此服务器已有账号，请直接登录。")
             self.user = owner(body.get("username"), password)
-        else:
+        elif not self.external:
             name = username(body.get("username"))
             if not self.verify(password) or name.lower() != self.user["username"].lower():
                 raise AuthError(401, "账号或密码不正确。")
-        if type(body.get("issueToken", False)) is not bool:
-            raise AuthError(400, "设备登录选项无效。")
-        result = dict(ok=True, authenticated=True, username=self.user["username"])
-        cookie = self.new_cookie()
+        self.name = (upstream or self.user)["username"]
+        self.role = upstream["role"] if upstream else ""
+        result = dict(ok=True, authenticated=True, username=self.name)
+        cookie = None if self.external else self.new_cookie()
         if body.get("issueToken"):
-            device = device_field(body.get("deviceId", ""), secrets.token_hex(16))
-            name = device_field(body.get("deviceName", ""), "桌面设备")
-            for old in list(self.sessions):
-                if old["deviceId"] == device:
-                    self.revoke(old)
-            token = "rbdev_" + secrets.token_urlsafe(32)
-            self.sessions.append(dict(id=secrets.token_hex(16), deviceId=device, deviceName=name,
-                                      tokenHash=hashlib.sha256(token.encode()).hexdigest(),
-                                      browser=self.browser, createdAt=self.now,
-                                      lastSeenAt=self.now, expiresAt=self.now + DEVICE_TTL))
-            result["token"] = token
-        self.save()
+            result["token"] = self.issue_device(body, browser=self.browser)
+        if cookie or body.get("issueToken"):
+            self.save()
         return result, cookie
+
+    def start_login(self, body):
+        if len(self.logins) >= MAX_BROWSER_LOGINS:
+            raise AuthError(429, "登录请求过多，请稍后再试。")
+        key, secret = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+        code = code[:4] + "-" + code[4:]
+        self.logins[key] = dict(id=key, pollSecretHash=hashlib.sha256(secret.encode()).hexdigest(),
+                                userCode=code, deviceId=device_field(body.get("deviceId", ""), secrets.token_hex(16)),
+                                deviceName=device_field(body.get("deviceName", ""), "桌面设备"),
+                                status="pending", createdAt=self.now, expiresAt=self.now + BROWSER_LOGIN_TTL,
+                                username=None, token=None, external=bool(self.external))
+        self.save()
+        return dict(ok=True, loginId=key, pollSecret=secret, userCode=code,
+                    authorizePath="/?authorize=" + key, expiresIn=BROWSER_LOGIN_TTL)
+
+    def poll_login(self, body):
+        key, secret = body.get("loginId"), body.get("pollSecret")
+        ticket = self.logins.get(key)
+        if not ticket:
+            return dict(ok=True, status="expired")
+        if not isinstance(secret, str) or not hmac.compare_digest(
+                ticket["pollSecretHash"], hashlib.sha256(secret.encode()).hexdigest()):
+            raise AuthError(401, "登录凭据无效。")
+        result = dict(ok=True, status=ticket["status"])
+        if ticket["status"] != "pending":
+            del self.logins[key]
+            if ticket["status"] == "approved":
+                result.update(username=ticket["username"], token=ticket.pop("token"))
+            self.save()
+        return result
+
+    def browser_request(self, key, body=None):
+        if not self.browser:
+            raise AuthError(401, "请在浏览器中登录。")
+        ticket = self.logins.get(key)
+        if not ticket:
+            raise AuthError(404, "登录请求已过期或不存在。")
+        if body is None:
+            return dict(ok=True, loginId=key, **select(ticket, ("status", "deviceName", "userCode", "expiresAt")))
+        if ticket["status"] != "pending":
+            raise AuthError(409, "此登录请求已处理。")
+        if body.get("decision") == "approve":
+            # The approving browser keeps its own independent session.
+            ticket.update(status="approved", username=self.name, token=self.issue_device(ticket))
+        elif body.get("decision") == "deny":
+            ticket["status"] = "denied"
+        else:
+            raise AuthError(400, "请选择允许或拒绝。")
+        self.save()
+        return dict(ok=True, status=ticket["status"], deviceName=ticket["deviceName"])
 
     def manage(self, method, route, body):
         if method == "POST" and route == "/api/auth/logout":
@@ -188,15 +389,18 @@ class Account:
                 self.revoke(self.current)
             self.browsers.pop(self.browser, None)
             self.save()
-            return dict(ok=True, authenticated=False), ""
-        if self.legacy or not self.user:
+            return dict(ok=True, authenticated=False), None if self.external else ""
+        if self.legacy or not self.name:
             raise AuthError(403, "请使用账号登录后管理设备。")
         if method == "POST" and route == "/api/auth/password":
+            if self.external:
+                raise AuthError(400, "密码由主站账号统一管理，请前往主站修改。")
             if not self.verify(body.get("currentPassword")):
                 raise AuthError(400, "当前密码不正确。")
             self.user = owner(self.user["username"], body.get("newPassword"))
             self.data["generation"] += 1
             self.browsers.clear()
+            self.logins.clear()
             self.sessions = [self.current] if self.current else []
             cookie = self.new_cookie() if self.browser else None
             self.save()
@@ -204,9 +408,9 @@ class Account:
         if method == "GET" and route == "/api/auth/devices":
             fields = ("id", "deviceId", "deviceName", "createdAt", "lastSeenAt")
             return dict(ok=True, devices=[dict(select(s, fields), current=s is self.current)
-                                          for s in self.sessions]), None
+                                          for s in self.sessions if self.owned(s)]), None
         if method == "POST" and route == "/api/auth/devices/revoke":
-            target = next((s for s in self.sessions if s["id"] == body.get("id")), None)
+            target = next((s for s in self.sessions if self.owned(s) and s["id"] == body.get("id")), None)
             if not target:
                 raise AuthError(404, "设备已移除或不存在。")
             self.revoke(target)
@@ -218,6 +422,8 @@ class Account:
 class CloudStore:
     """Serialize index and project transactions across threads and processes."""
     def __init__(self, directory, token=""):
+        base = external_url("EXTERNAL_AUTH_BASE_URL")
+        self.external = ExternalAuth(base) if base else None
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = self.root / ".projects.lock"
@@ -226,7 +432,7 @@ class CloudStore:
         self.token = token
         # Recover an interrupted index update from the authoritative project files.
         with exclusive(self.lock):
-            Account(self.auth, initialize=True).bootstrap()
+            Account(self.auth, self.external, initialize=True).bootstrap()
             projects = [summary(self.read(p.parent.name)) for p in sorted(self.root.glob("*/state.json"))]
             if projects or self.index.exists():
                 self.write_index(projects)
@@ -360,23 +566,37 @@ class CloudHandler(BaseHandler):
                 return False
         return True
 
-    def login(self, account, body, setup):
-        # Serialized with account creation so concurrent requests cannot overrun the limit.
+    def reserve_attempt(self, attempts, limit):
+        # Reserve before contacting the portal so concurrent attempts count toward the limit.
         now, ip = time.monotonic(), self.client_address[0]
-        failures = self.server.failures
-        for address in list(failures):
-            failures[address] = [t for t in failures[address] if t > now - 300]
-            if not failures[address]:
-                del failures[address]
-        if len(failures.get(ip, [])) >= 10:
-            raise AuthError(429, "登录尝试过多，请稍后再试。")
-        try:
-            result = account.login(body, setup)
-        except AuthError:
-            failures.setdefault(ip, []).append(now)
-            raise
-        failures.pop(ip, None)
-        return result
+        with self.server.attempt_lock:
+            for address in list(attempts):
+                attempts[address] = [t for t in attempts[address] if t > now - 300]
+                if not attempts[address]:
+                    del attempts[address]
+            if len(attempts.get(ip, [])) >= limit:
+                raise AuthError(429, "登录尝试过多，请稍后再试。")
+            attempts.setdefault(ip, []).append(now)
+        return now
+
+    def login(self, body, setup):
+        store = self.server.store
+        if store.external and setup:
+            raise AuthError(409, "当前服务器已接入主站账号，请直接登录。")
+        if type(body.get("issueToken", False)) is not bool:
+            raise AuthError(400, "设备登录选项无效。")
+        user, cookies = None, []
+        if store.external:
+            attempt = self.reserve_attempt(self.server.failures, 10)
+            user, cookies = store.external.login(body)
+        with exclusive(store.lock):
+            if not store.external:
+                attempt = self.reserve_attempt(self.server.failures, 10)
+            result, cookie = Account(store.auth, store.external).login(body, setup, user)
+            with self.server.attempt_lock:
+                ip = self.client_address[0]
+                self.server.failures[ip] = [t for t in self.server.failures.get(ip, []) if t > attempt]
+        return self.reply(result, cookies=cookies if store.external else [self.cookie(cookie)])
 
     def body(self, limit):
         lengths = self.headers.get_all("Content-Length", [])
@@ -423,28 +643,54 @@ class CloudHandler(BaseHandler):
         if any(len(v) != 1 for v in query.values()):
             raise ValueError("查询参数重复。")
         store = self.server.store
-        with exclusive(store.lock):
-            account = Account(store.auth)
-            result, cookie = self.authorized(account, route, {k: v[0] for k, v in query.items()}, body)
-        if isinstance(result, str):
-            return self.reply(result.encode(), content_type="text/plain; charset=utf-8")
-        return self.reply(result, cookie=self.cookie(cookie))
-
-    def authorized(self, account, route, query, body):
-        method, store = self.command, self.server.store
-        if method == "POST" and route in ("/api/auth/setup", "/api/auth/login"):
+        public = method == "POST" and route in ("/api/auth/browser/start", "/api/auth/browser/poll")
+        if method == "POST" and (public or route in ("/api/auth/setup", "/api/auth/login")):
             browser = any(key in self.headers for key in ("Origin", "Referer", "Sec-Fetch-Site"))
             if browser and not self.same_origin():
                 raise AuthError(403, "需要同源请求。")
-            return self.login(account, body, route == "/api/auth/setup")
-        authenticated = account.authenticate(self.headers, store.token)
+            if not public:
+                return self.login(body, route == "/api/auth/setup")
+            if route == "/api/auth/browser/start":
+                self.reserve_attempt(self.server.starts, 20)
+        # Keep the upstream network round trip outside the project and account transaction.
+        upstream = None
+        if store.external and not public and "Authorization" not in self.headers:
+            pair = store.external.cookie_pair(self.headers.get("Cookie", ""))
+            if pair:
+                if method != "GET" and not self.same_origin():
+                    raise AuthError(403, "需要同源请求。")
+                if method == "POST" and route == "/api/auth/logout":
+                    # A signed-in portal user without an allowed role must also be able to sign out.
+                    return self.reply(dict(ok=True, authenticated=False), cookies=store.external.logout(pair))
+                upstream, _ = store.external.request("me", cookie=pair)
+        with exclusive(store.lock):
+            account = Account(store.auth, store.external)
+            result, cookie = self.authorized(account, route, {k: v[0] for k, v in query.items()}, body, upstream)
+        if isinstance(result, str):
+            return self.reply(result.encode(), content_type="text/plain; charset=utf-8")
+        return self.reply(result, cookies=[self.cookie(cookie)] if cookie is not None else [])
+
+    def authorized(self, account, route, query, body, upstream):
+        method, store = self.command, self.server.store
+        if method == "POST" and route == "/api/auth/browser/start":
+            return account.start_login(body), None
+        if method == "POST" and route == "/api/auth/browser/poll":
+            return account.poll_login(body), None
+        authenticated = account.authenticate(self.headers, store.token, upstream)
         if method == "GET" and route == "/api/auth/status":
-            name = account.user["username"] if authenticated and account.user else None
-            return dict(mode="cloud", authenticated=authenticated, setupRequired=not account.user, username=name), None
+            return dict(mode="cloud", authenticated=authenticated, setupRequired=not store.external and not account.user,
+                        externalAuth=bool(store.external), loginUrl=store.external.login_url if store.external else None,
+                        forbidden=account.forbidden, username=account.name, displayName=account.display_name), None
+        if account.forbidden:
+            raise AuthError(403, "当前主站账号无权访问此看板。")
         if not authenticated or (account.browser and route.startswith("/api/sync/")):
             raise AuthError(401, "需要登录。")
         if method != "GET" and account.browser and not self.same_origin():
             raise AuthError(403, "需要同源请求。")
+        if method == "GET" and route.startswith("/api/auth/browser/request/"):
+            return account.browser_request(route.removeprefix("/api/auth/browser/request/")), None
+        if method == "POST" and route == "/api/auth/browser/approve":
+            return account.browser_request(body.get("loginId"), body), None
         if route.startswith("/api/auth/"):
             return account.manage(method, route, body)
         if (account.current and route.startswith(SYNC_PREFIX) and method == "POST"
@@ -527,6 +773,8 @@ def create_server(host=None, port=None, *, data_dir=None, token=None, cookie_sec
     server = ThreadingHTTPServer((host, port), CloudHandler)
     server.store = store
     server.cookie_secure = os.environ.get("COOKIE_SECURE") == "1" if cookie_secure is None else cookie_secure
+    server.attempt_lock = threading.Lock()
+    server.starts = {}
     server.failures = {}
     return server
 

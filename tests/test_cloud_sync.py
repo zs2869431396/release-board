@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,13 +105,81 @@ class MergeTests(unittest.TestCase):
                 self.assertTrue((Path(tmp) / "auth.json").is_file())
 
 
+class PortalHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, status, payload, *cookies):
+        self.send_response(status)
+        for header in cookies:
+            self.send_header("Set-Cookie", header)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def do_GET(self):
+        portal = self.server
+        cookie = self.headers.get("Cookie")
+        portal.calls.append((self.path, cookie))
+        if self.path == "/api/auth/me":
+            return self.respond(200, dict(user=portal.sessions.get(cookie)))
+        self.respond(404, {})
+
+    def do_POST(self):
+        portal = self.server
+        cookie = self.headers.get("Cookie")
+        portal.calls.append((self.path, cookie))
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/auth/logout":
+            portal.sessions.pop(cookie, None)
+            if portal.logout_error:
+                return self.respond(503, {})
+            return self.respond(200, {}, "unrelated=; Max-Age=0", "portal_session=; Path=/; Max-Age=0; HttpOnly")
+        if self.path != "/api/auth/login" or set(body) != {"username", "password"}:
+            return self.respond(400, {})
+        if portal.status == 302:
+            self.send_response(302)
+            self.send_header("Location", "/unexpected")
+            self.end_headers()
+            return
+        if portal.status != 200 or body["password"] != portal.password:
+            return self.respond(portal.status if portal.status != 200 else 401, {})
+        user = portal.users.get(body["username"])
+        pair = portal.sign_in(user)
+        self.respond(200, dict(user=user), "unrelated=skip; Path=/", pair + "; Path=/; HttpOnly; SameSite=Lax")
+
+
+class Portal(ThreadingHTTPServer):
+    """Real HTTP boundary for both integration tests and the isolated Edge login flow."""
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), PortalHandler)
+        self.sessions, self.calls = {}, []
+        self.password = secrets.token_urlsafe()
+        self.status, self.logout_error = 200, False
+        self.users = {
+            "Demo": dict(username="Demo", display_name="示例账号", role="Admin", status="active"),
+            "Other": dict(username="Other", role="admin"),
+            "Member": dict(username="Member", role="member"),
+            "Inactive": dict(username="Inactive", role="admin", status="disabled"),
+        }
+        self.env = dict(EXTERNAL_AUTH_BASE_URL="http://%s:%d/" % self.server_address,
+                        EXTERNAL_AUTH_LOGIN_URL="https://portal.example.com/login",
+                        EXTERNAL_AUTH_COOKIE="portal_session", EXTERNAL_AUTH_ALLOWED_ROLES=" ADMIN, owner ")
+
+    def sign_in(self, user):
+        pair = "portal_session=" + secrets.token_urlsafe()
+        self.sessions[pair] = user
+        return pair
+
+
 class CloudTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.cloud = self.root / "cloud"
-        self.enterContext(patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN=""))
+        self.enterContext(patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN="",
+                                    EXTERNAL_AUTH_BASE_URL=""))
         self.credentials = dict(username="Board.Owner", password=secrets.token_urlsafe())
         self.token = secrets.token_urlsafe()
         self.remote = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.cloud, token=self.token,
@@ -244,7 +313,8 @@ class CloudTests(unittest.TestCase):
         a, b = (self.start(server.create_server(root=path, port=0)) for path in (first, second))
         body = dict(self.credentials, serverUrl=self.url)
         probe = "/api/sync/server-status?serverUrl=" + self.url
-        self.assertEqual(self.request(probe, target=a), dict(ok=True, setupRequired=True, serverUrl=self.url))
+        self.assertEqual(self.request(probe, target=a), dict(ok=True, setupRequired=True, serverUrl=self.url,
+                                                              externalAuth=False, loginUrl=None))
         result = self.request("/api/sync/setup", dict(body, deviceName="Office"), target=a)
         self.assertFalse(self.request(probe, target=b)["setupRequired"])
         self.assertTrue(result["sync"]["authenticated"])
@@ -632,7 +702,8 @@ class CloudTests(unittest.TestCase):
 
     def test_owner_setup_hash_restart_bootstrap_and_optional_legacy_access(self):
         path = self.cloud / "auth.json"
-        initial = dict(mode="cloud", setupRequired=True, authenticated=False, username=None)
+        initial = dict(mode="cloud", setupRequired=True, authenticated=False, username=None, displayName=None,
+                       forbidden=False, externalAuth=False, loginUrl=None)
         self.assertEqual(self.request("/api/auth/status"), initial)
         for bad in ({"username": "a"}, {"username": "x" * 41}, {"username": "unsafe/dir"},
                     {"username": "新用户"}, {"password": "tiny"}, {"password": "x" * 129}):
@@ -665,11 +736,329 @@ class CloudTests(unittest.TestCase):
                                   target=boot)
             self.assertEqual(result["username"], "Another")
         self.assertEqual(self.request("/api/auth/status", headers=session, target=restarted),
-                         dict(initial, setupRequired=False, authenticated=True, username="Board.Owner"))
+                         dict(initial, setupRequired=False, authenticated=True, username="Board.Owner",
+                              displayName="Board.Owner"))
         self.request("/api/auth/login", dict(self.credentials, username="board.owner"), target=restarted)
         self.request("/api/auth/devices", headers=self.auth, status=403)
         self.request("/api/auth/logout", {}, headers=dict(session, Origin=self.url))
         self.request("/api/projects", headers=session, status=401, target=restarted)
+
+    def web_session(self):
+        _, headers = self.request("/api/auth/setup", self.credentials, raw=True)
+        return {"Cookie": headers["Set-Cookie"].split(";")[0], "Origin": self.url}
+
+    def test_one_time_browser_approval_sync_and_revocation(self):
+        session = self.web_session()
+        device = dict(deviceName="开发电脑", deviceId="work")
+        old = self.request("/api/auth/login", dict(self.credentials, issueToken=True, **device))
+        ticket = self.request("/api/auth/browser/start", device)
+        key = ticket["loginId"]
+        self.assertRegex(key, r"^[\w-]{32}$")
+        self.assertRegex(ticket["userCode"], r"^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$")
+        self.assertEqual(ticket["authorizePath"], "/?authorize=" + key)
+        self.assertEqual(ticket["expiresIn"], 300)
+        path = self.cloud / "auth.json"
+        stored = json.loads(path.read_bytes())["browserLogins"][key]
+        self.assertEqual(stored["expiresAt"] - stored["createdAt"], 300)
+        self.assertEqual(stored["pollSecretHash"], hashlib.sha256(ticket["pollSecret"].encode()).hexdigest())
+        self.assertNotIn(ticket["pollSecret"], str(stored))
+        get = "/api/auth/browser/request/" + key
+        self.request(get, status=401)
+        self.request(get, headers=self.auth, status=401)
+        request = self.request(get, headers=session)
+        self.assertEqual(request, dict(ok=True, status="pending", loginId=key, deviceName=device["deviceName"],
+                                       userCode=ticket["userCode"], expiresAt=stored["expiresAt"]))
+        poll = dict(loginId=key, pollSecret=ticket["pollSecret"])
+        self.request("/api/auth/browser/poll", dict(poll, pollSecret="incorrect"), status=401)
+        self.assertEqual(self.request("/api/auth/browser/poll", poll), dict(ok=True, status="pending"))
+        approve = "/api/auth/browser/approve"
+        decision = dict(loginId=key, decision="approve")
+        self.request(approve, decision, status=401)
+        self.request(approve, decision, headers=self.auth, status=401)
+        self.request(approve, decision, headers=dict(session, Origin="https://example.com"), status=403)
+        self.request(approve, dict(decision, decision="invalid"), headers=session, status=400)
+        self.assertEqual(self.request(approve, decision, headers=session),
+                         dict(ok=True, status="approved", deviceName=device["deviceName"]))
+        self.request(approve, decision, headers=session, status=409)
+        self.assertEqual(self.request(get, headers=session), dict(request, status="approved"))
+        self.request("/api/auth/browser/poll", dict(poll, pollSecret="incorrect"), status=401)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.request("/api/auth/browser/poll", poll), range(2)))
+        self.assertCountEqual([r["status"] for r in results], ["approved", "expired"])
+        result = next(r for r in results if r["status"] == "approved")
+        self.assertEqual(result["username"], self.credentials["username"])
+        self.assertTrue(result["token"].startswith("rbdev_"))
+        self.assertNotIn(result["token"].encode(), path.read_bytes())
+        self.assertFalse(json.loads(path.read_bytes())["browserLogins"])
+        self.request(get, headers=session, status=404)
+        auth = {"Authorization": "Bearer " + result["token"]}
+        self.request("/api/sync/projects", headers={"Authorization": "Bearer " + old["token"]}, status=401)
+        self.request("/api/sync/project/demo", dict(deviceId="work"), headers=auth)
+        devices = self.request("/api/auth/devices", headers=session)["devices"]
+        self.assertEqual([d["deviceName"] for d in devices], ["开发电脑"])
+        self.request("/api/auth/devices/revoke", dict(id=devices[0]["id"]), headers=session)
+        self.request("/api/sync/projects", headers=auth, status=401)
+        self.assertTrue(self.request("/api/auth/status", headers=session)["authenticated"])
+
+    def test_browser_login_deny_expire_prune_and_throttle(self):
+        session = self.web_session()
+        start, approve, poll = ("/api/auth/browser/" + op for op in ("start", "approve", "poll"))
+        self.request(start, dict(deviceName="bad\nname"), status=400)
+        t = self.request(start, {})
+        self.request(approve, dict(loginId=t["loginId"], decision="deny"), headers=session)
+        self.assertEqual(self.request(poll, t), dict(ok=True, status="denied"))
+        self.assertEqual(self.request(poll, t), dict(ok=True, status="expired"))
+        t = self.request(start, {})
+        pending = self.request(start, {})
+        self.request(approve, dict(loginId=t["loginId"], decision="approve"), headers=session)
+        with patch.object(sync_server, "MAX_BROWSER_LOGINS", 2):
+            self.request(start, {}, status=429)
+        for _ in range(15):
+            self.request(start, {})
+        self.request(start, {}, status=429)
+        expires = max(t["expiresAt"] for t in json.loads((self.cloud / "auth.json").read_bytes())["browserLogins"].values())
+        with patch("sync_server.time.time", return_value=expires):
+            self.request("/api/auth/browser/request/" + pending["loginId"], headers=session, status=404)
+            self.assertEqual(self.request(poll, t), dict(ok=True, status="expired"))
+        self.request("/api/auth/browser/request/" + pending["loginId"], headers=session, status=404)
+        self.request(approve, dict(loginId=t["loginId"], decision="approve"), headers=session, status=404)
+        self.assertFalse(json.loads((self.cloud / "auth.json").read_bytes())["browserLogins"])
+
+    def test_desktop_browser_login_cancel_deny_expire_import_and_change_server(self):
+        session = self.web_session()
+        board = self.device("local")
+        local = self.start(server.create_server(board, port=0))
+        path = board.root / "config.json"
+        initial = path.read_bytes()
+        self.remote.store.create(dict(id="cloud", name="Cloud"))
+
+        def desktop(action, **body):
+            return self.request("/api/sync/browser-login/" + action, body, target=local)
+
+        def start(**kwargs):
+            result = desktop("start", serverUrl=self.url + "/", deviceName="开发机", **kwargs)
+            self.assertEqual(result["authorizeUrl"], self.url + "/?authorize=" + result["loginId"])
+            self.assertNotIn("pollSecret", result)
+            self.assertNotIn(self.token, str(result))
+            self.assertNotIn(local.pending_browser_login["pollSecret"].encode(), path.read_bytes())
+            return result["loginId"]
+
+        key = start()
+        self.assertEqual(desktop("poll", loginId="unrelated")["status"], "expired")
+        self.assertEqual(desktop("poll", loginId=key)["status"], "pending")
+        self.assertEqual(desktop("cancel"), dict(ok=True))
+        self.assertIsNone(local.pending_browser_login)
+        self.assertEqual(desktop("poll", loginId=key)["status"], "expired")
+        key = start()
+        self.request("/api/auth/browser/approve", dict(loginId=key, decision="deny"), headers=session)
+        self.assertEqual(desktop("poll", loginId=key)["status"], "denied")
+        self.assertIsNone(local.pending_browser_login)
+        key = start()
+        local.pending_browser_login["expiresAt"] = 0
+        self.assertEqual(desktop("poll", loginId=key)["status"], "expired")
+        self.assertEqual(initial, path.read_bytes())
+        key = start()
+        self.request("/api/auth/browser/approve", dict(loginId=key, decision="approve"), headers=session)
+        result = desktop("poll", loginId=key)
+        self.assertEqual((result["status"], result["imported"]), ("approved", 1))
+        self.assertEqual([r["projectId"] for r in result["results"] if r["ok"]], ["demo", "cloud"])
+        self.assertTrue(result["sync"]["authenticated"])
+        self.assertNotIn("token", result["sync"])
+        self.assertIsNone(local.pending_browser_login)
+        current = load_config(board.root)
+        self.assertEqual(current["projects"][:2], board.settings["projects"])
+        self.assertEqual(current["sync"]["deviceName"], "开发机")
+        self.assertEqual(current["sync"]["deviceId"], "local")
+        other = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.root / "other"))
+        url = "http://%s:%d" % other.server_address
+        _, headers = self.request("/api/auth/setup", self.credentials, target=other, raw=True)
+        other.store.create(dict(id="another", name="Another"))
+        key = desktop("start", serverUrl=url, importAll=False)["loginId"]
+        self.request("/api/auth/browser/approve", dict(loginId=key, decision="approve"), target=other,
+                     headers={"Cookie": headers["Set-Cookie"].split(";")[0], "Origin": url})
+        result = desktop("poll", loginId=key)
+        self.assertEqual((result["imported"], result["results"]), (0, []))
+        current = load_config(board.root)
+        self.assertEqual(len(current["projects"]), 3)
+        self.assertFalse(any(p["syncEnabled"] for p in current["projects"]))
+        self.assertEqual([p["id"] for p in other.store.projects()], ["another"])
+
+    def test_cancellation_during_one_time_pickup_discards_and_revokes_credential(self):
+        session = self.web_session()
+        local = self.start(server.create_server(root=self.root / "desktop", port=0))
+        base = "/api/sync/browser-login/"
+        ticket = self.request(base + "start", dict(serverUrl=self.url), target=local)
+        body = dict(loginId=ticket["loginId"])
+        self.request("/api/auth/browser/approve", dict(body, decision="approve"), headers=session)
+        received, release = threading.Event(), threading.Event()
+        original = SyncClient.poll_browser_login
+
+        def hold(client, pending):
+            result = original(client, pending)
+            received.set()
+            release.wait(4)
+            return result
+
+        with patch.object(SyncClient, "poll_browser_login", hold), ThreadPoolExecutor(max_workers=1) as pool:
+            polling = pool.submit(self.request, base + "poll", body, target=local)
+            try:
+                self.assertTrue(received.wait(3))
+                self.request(base + "cancel", body, target=local)
+            finally:
+                release.set()
+            self.assertEqual(polling.result(), dict(ok=True, status="expired"))
+        self.assertIsNone(local.pending_browser_login)
+        self.assertFalse((local.root / "config.json").exists())
+        self.assertFalse(self.request("/api/auth/devices", headers=session)["devices"])
+
+    def test_uncollected_device_is_removed_on_expiry_or_revocation(self):
+        session = self.web_session()
+        for revoke in (False, True):
+            ticket = self.request("/api/auth/browser/start", {})
+            key = ticket["loginId"]
+            self.request("/api/auth/browser/approve", dict(loginId=key, decision="approve"), headers=session)
+            device, = self.request("/api/auth/devices", headers=session)["devices"]
+            if revoke:
+                self.request("/api/auth/devices/revoke", dict(id=device["id"]), headers=session)
+            else:
+                expires = self.request("/api/auth/browser/request/" + key, headers=session)["expiresAt"]
+                with patch("sync_server.time.time", return_value=expires):
+                    self.assertFalse(self.request("/api/auth/devices", headers=session)["devices"])
+            self.assertEqual(self.request("/api/auth/browser/poll", ticket), dict(ok=True, status="expired"))
+            self.assertFalse(json.loads((self.cloud / "auth.json").read_bytes())["browserLogins"])
+
+    def use_portal(self, **env):
+        portal = self.start(Portal())
+        self.cloud = self.root / "delegated"
+        with patch.dict(os.environ, {**portal.env, **env}):
+            self.remote = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.cloud,
+                                                              token=self.token, cookie_secure=False))
+        self.url = "http://%s:%d" % self.remote.server_address
+        return portal
+
+    def test_external_auto_login_browser_approval_and_logout(self):
+        portal = self.use_portal(ADMIN_USERNAME="Ignored", ADMIN_PASSWORD=secrets.token_hex())
+        expected = dict(mode="cloud", setupRequired=False, externalAuth=True, authenticated=False,
+                        username=None, displayName=None, loginUrl=portal.env["EXTERNAL_AUTH_LOGIN_URL"], forbidden=False)
+        self.assertEqual(self.request("/api/auth/status"), expected)
+        self.request("/api/projects", headers=self.auth, status=401)
+        self.request("/api/auth/setup", self.credentials, status=409)
+        self.assertIsNone(json.loads((self.cloud / "auth.json").read_bytes())["user"])
+        pair = portal.sign_in(portal.users["Demo"])
+        session = {"Cookie": "unrelated=skip; " + pair + "; other=omit", "Origin": self.url}
+        status = self.request("/api/auth/status", headers=session)
+        self.assertEqual(status, dict(expected, authenticated=True, username="Demo", displayName="示例账号"))
+        self.assertEqual(portal.calls, [("/api/auth/me", pair)])
+        self.request("/api/sync/projects", headers=session, status=401)
+        self.request("/api/projects", dict(name="Demo"), headers=session)
+        self.request("/api/auth/password", {}, headers=session, status=400)
+        local = self.start(server.create_server(root=self.root / "desktop", port=0))
+        probe = self.request("/api/sync/server-status?serverUrl=" + self.url, target=local)
+        self.assertEqual(probe, dict(ok=True, setupRequired=False, serverUrl=self.url,
+                                     externalAuth=True, loginUrl=expected["loginUrl"]))
+        start = self.request("/api/sync/browser-login/start", dict(serverUrl=self.url), target=local)
+        key = start["loginId"]
+        info = self.request("/api/auth/browser/request/" + key, headers=session)
+        self.assertEqual(info["userCode"], start["userCode"])
+        approve = dict(loginId=key, decision="approve")
+        self.request("/api/auth/browser/approve", approve, headers=dict(session, Origin="null"), status=403)
+        self.request("/api/auth/browser/approve", approve, headers=session)
+        result = self.request("/api/sync/browser-login/poll", dict(loginId=key), target=local)
+        self.assertEqual((result["status"], result["sync"]["username"], result["imported"]), ("approved", "Demo", 1))
+        self.assertTrue(result["results"][0]["ok"])
+        self.assertTrue(all(call == ("/api/auth/me", pair) for call in portal.calls))
+        self.assertNotIn(pair.encode(), (self.cloud / "auth.json").read_bytes())
+        self.request("/api/auth/logout", {}, headers=dict(session, Origin="null"), status=403)
+        _, headers = self.request("/api/auth/logout", {}, headers=session, raw=True)
+        self.assertEqual(headers.get_all("Set-Cookie"), ["portal_session=; Path=/; Max-Age=0; HttpOnly"])
+        self.assertNotIn(pair, portal.sessions)
+        self.assertEqual(self.request("/api/auth/status", headers=session), expected)
+        self.assertTrue(self.request("/api/sync/devices", target=local)["devices"][0]["current"])
+
+    def test_external_password_cookie_proxy_and_account_scoped_devices(self):
+        portal = self.use_portal()
+        credentials = dict(username="Demo", password=portal.password)
+        raw, headers = self.request("/api/auth/login", credentials, raw=True)
+        self.assertEqual(json.loads(raw), dict(ok=True, authenticated=True, username="Demo"))
+        self.assertEqual(len(headers.get_all("Set-Cookie")), 1)
+        self.assertTrue(headers["Set-Cookie"].endswith("; Path=/; HttpOnly; SameSite=Lax"))
+        pair = headers["Set-Cookie"].split(";")[0]
+        self.assertIn(pair, portal.sessions)
+        session = {"Cookie": pair, "Origin": self.url}
+        self.assertTrue(self.request("/api/auth/status", headers=session)["authenticated"])
+        device = dict(credentials, issueToken=True, deviceId="shared")
+        result, headers = self.request("/api/auth/login", device, raw=True)
+        self.assertIsNone(headers.get("Set-Cookie"))
+        self.assertEqual(list(portal.sessions), [pair])
+        self.assertEqual(portal.calls[-1][0], "/api/auth/logout")
+        auth = {"Authorization": "Bearer " + json.loads(result)["token"]}
+        first = self.request("/api/auth/devices", headers=auth)["devices"][0]
+        self.assertTrue(first["current"])
+        other = self.request("/api/auth/login", dict(device, username="Other"))
+        second = {"Authorization": "Bearer " + other["token"]}
+        self.assertEqual(len(self.request("/api/auth/devices", headers=second)["devices"]), 1)
+        self.request("/api/auth/devices/revoke", dict(id=first["id"]), headers=second, status=404)
+        portal.sessions[pair] = dict(portal.users["Demo"], username="DEMO")
+        self.assertEqual([dict(first, current=False)], self.request("/api/auth/devices", headers=session)["devices"])
+        self.request("/api/auth/devices/revoke", dict(id=first["id"]), headers=session)
+        self.request("/api/auth/devices", headers=auth, status=401)
+        _, headers = self.request("/api/auth/logout", {}, headers=second, raw=True)
+        self.assertIsNone(headers.get("Set-Cookie"))
+        self.request("/api/auth/devices", headers=second, status=401)
+        local = self.start(server.create_server(root=self.root / "desktop", port=0))
+        result = self.request("/api/sync/login", dict(credentials, serverUrl=self.url), target=local)
+        self.assertEqual(result["sync"]["username"], "Demo")
+        self.assertEqual(list(portal.sessions), [pair])
+        password = dict(currentPassword=portal.password, newPassword=secrets.token_hex())
+        result = self.request("/api/sync/password", password, target=local, status=400)
+        self.assertEqual(result["error"], "密码由主站账号统一管理，请前往主站修改。")
+
+    def test_external_forbidden_and_invalid_users_never_leak_cookies(self):
+        portal = self.use_portal()
+        pair = portal.sign_in(portal.users["Member"])
+        session = {"Cookie": pair, "Origin": self.url}
+        state = self.request("/api/auth/status", headers=session)
+        self.assertFalse(state["authenticated"])
+        self.assertTrue(state["forbidden"])
+        self.request("/api/projects", headers=session, status=403)
+        self.request("/api/auth/browser/approve", {}, headers=session, status=403)
+        for name, status in (("Member", 403), ("Inactive", 401), ("Unknown", 401)):
+            for direct in (False, True):
+                login_body = dict(username=name, password=portal.password, issueToken=direct)
+                _, headers = self.request("/api/auth/login", login_body, raw=True, status=status)
+                self.assertIsNone(headers.get("Set-Cookie"))
+                self.assertEqual(list(portal.sessions), [pair])
+        portal.logout_error = True
+        _, headers = self.request("/api/auth/logout", {}, headers=session, raw=True)
+        self.assertIn("portal_session=; Max-Age=0", headers["Set-Cookie"])
+        for user in ({"username": " "}, portal.users["Inactive"], None, "bad"):
+            portal.sessions[pair] = user
+            result = self.request("/api/auth/status", headers=session)
+            self.assertFalse(result["authenticated"] or result["forbidden"])
+
+    def test_external_login_no_redirects_limits_and_optional_roles(self):
+        portal = self.use_portal(EXTERNAL_AUTH_ALLOWED_ROLES="")
+        session = {"Cookie": portal.sign_in(portal.users["Member"])}
+        self.assertTrue(self.request("/api/auth/status", headers=session)["authenticated"])
+        for i in range(10):
+            portal.status = (302, 403, 500)[i % 3]
+            self.request("/api/auth/login", self.credentials, status=403 if portal.status == 403 else 401)
+        self.request("/api/auth/login", self.credentials, status=429)
+        self.assertEqual([p for p, _ in portal.calls], ["/api/auth/me"] + ["/api/auth/login"] * 10)
+
+    def test_invalid_external_config_fails_closed(self):
+        for key, values in (("EXTERNAL_AUTH_BASE_URL", ["file:///tmp", "https://user@example.com",
+                                                       "http://bad host", "http://example.com/#invalid",
+                                                       "http://example.com:70000", "https://example.com?x"]),
+                            ("EXTERNAL_AUTH_LOGIN_URL", ["javascript:alert(1)", "https://example.com\\@host"]),
+                            ("EXTERNAL_AUTH_COOKIE", ["bad name", "x=y", "bad;cookie", "x\r\ninvalid"])):
+            for invalid in values:
+                env = dict(EXTERNAL_AUTH_BASE_URL="http://portal-app:3000")
+                env[key] = invalid
+                with self.subTest(key=key, value=invalid), patch.dict(os.environ, env):
+                    with self.assertRaisesRegex(ValueError, key):
+                        sync_server.create_server(port=0, data_dir=self.root / "bad")
+        self.assertFalse((self.root / "bad").exists())
 
     def test_setup_is_atomic_and_rate_limited(self):
         def attempt(i):

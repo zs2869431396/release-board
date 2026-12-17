@@ -1,4 +1,4 @@
-# Release Board · 发布看板 v2.1.0
+# Release Board · 发布看板 v2.2.0
 
 **把需求、AI 会话、Git 分支和待发布的改动放在一起。** Release Board 是一款本地运行的桌面伴侣，也提供通用的 stdio MCP 服务。你可以在编辑器里交接一项工作，回到看板查看它在哪条分支、是否已进测试，还有什么需要在上线前确认。
 
@@ -10,7 +10,7 @@
 
 1. 双击 **`Release-Board-Setup.exe`**，按中文向导为当前用户安装。使用默认位置或选择专用空目录。安装包内置 Electron 43.2.0 和官方 Python 3.12.10（Windows x64），无需系统 Python。
 2. 保持勾选 **立即打开 Release Board** 并点 **完成**。以后可从桌面或开始菜单打开。
-3. 使用自托管服务器时，填写服务器地址、账号和密码，点 **登录并同步**。首次使用可点 **创建新账号**。仅在本机使用时，直接点 **选择本地项目文件夹…**。只有扫描本地仓库时才需要 Git。
+3. 使用自托管服务器时，确认服务器地址，点 **通过网页登录（推荐）**。确认浏览器中显示的是你的设备，且两端核对码一致，点 **允许此设备登录**。也可展开 **或直接输入账号密码登录**。仅在本机使用时，直接点 **选择本地项目文件夹…**。只有扫描本地仓库时才需要 Git。
 
 点击关闭按钮后，窗口会隐藏到系统托盘，后台同步继续运行。单击托盘图标或再次启动应用可恢复窗口。要彻底退出，请右键托盘图标并选择 **退出**。升级或卸载前请先备份数据、退出看板及相关 AI 客户端。可从 Windows「设置 → 应用」卸载。
 
@@ -157,9 +157,9 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 
 ## 可选的自托管同步
 
-每台服务器只有一个所有者账号，登录后可以访问该服务器的全部项目。仅在本机使用无需注册。云端服务仅依赖 Python 3.12 标准库，无需 Git 或项目仓库。
+默认每台服务器只有一个所有者账号，也可接入已有主站。**同一服务器的所有获准账号共享全部项目**，设备管理按账号隔离。仅在本机使用无需注册。云端服务仅依赖 Python 3.12 标准库，无需 Git 或项目仓库。
 
-### 启动服务器与首次建号
+### 启动服务器与首次建号（默认独立模式）
 
 - 在受信任的网络中运行 `python sync_server.py`。默认 `HOST=127.0.0.1`、`PORT=18421`、`DATA_DIR=./cloud-data`。也可以在仓库根目录运行 `docker compose -f deploy/docker-compose.example.yml up -d --build`。示例只发布到宿主机回环地址，容器根目录只读，数据写入命名卷。
 - **请先建号，再开放外部访问。** 首次打开网页，填写账号名、密码并确认密码，点 **创建并登录**。首个成功提交者成为所有者，之后关闭注册。账号名为 2–40 个英文字母、数字、点、短横线或下划线，登录时不区分大小写。密码为 6–128 个字符，建议使用独立的长随机密码。
@@ -168,12 +168,32 @@ claude mcp add --transport stdio --scope user release_board -- python "C:/path/t
 - 跨设备访问使用 HTTPS 反向代理，保留原始 `Host`，由代理覆盖 `X-Forwarded-Proto` 为 `https`，设置 `COOKIE_SECURE=1`，限制只有可信代理能直接连接应用。`GET /healthz` 可检查服务。每个来源地址在 5 分钟内失败 10 次后会限流，代理还可按客户端地址限流。
 - 从旧版升级前先备份，并在私有网络完成建号。仅在旧客户端迁移期可显式设置 `SYNC_TOKEN`（至少 16 个字符）以兼容旧 Bearer 请求。它不用于网页登录或 Cookie 签名，改密不会撤销它。各设备完成账号登录后应移除此变量并重启。
 
+### 可选的主站账号接入
+
+在服务环境或 [Compose 示例](deploy/docker-compose.example.yml) 中设置以下变量，重启同步服务。接入后由主站验证账号、管理密码，独立账号、首次建号、`ADMIN_*` 和旧版 `SYNC_TOKEN` 不参与认证。建议切换认证来源前备份数据并移除不再使用的设备。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `EXTERNAL_AUTH_BASE_URL` | 留空使用独立模式。填写可信主站 API 的 HTTP(S) 基地址，如 `https://portal.example.com`，不含账号、密码、查询参数或片段。仅在可信内网使用 HTTP。 |
+| `EXTERNAL_AUTH_COOKIE` | 指定唯一转发的会话 Cookie 名，默认 `session`。 |
+| `EXTERNAL_AUTH_LOGIN_URL` | 选填用户可访问的 HTTP(S) 登录页，如 `https://portal.example.com/login`。配置后网页会显示 **前往主站登录**。 |
+| `EXTERNAL_AUTH_ALLOWED_ROLES` | 允许的角色，以逗号分隔，不区分大小写，如 `admin,owner`。**留空允许所有有效的主站账号访问整个看板**。 |
+
+主站需在基地址下提供以下端点。请求超时为 5 秒，服务不会跟随重定向，也不直接访问主站数据库。
+
+- `GET /api/auth/me` 只接收指定的会话 Cookie。成功返回 HTTP 200 和 `{"user":{"username":"…","display_name":"…","role":"admin","status":"active"}}`，未登录时返回 `{"user":null}`。账号名不能为空，`status` 可省略，存在时必须为 `active`。显示名可省略，配置角色限制时需要 `role`。
+- `POST /api/auth/login` 接收 JSON 字段 `username` 和 `password`，成功时返回相同用户结构及 `Set-Cookie`。网页只转发指定名称的 Cookie。若要跨站点复用会话，主站须为看板和主站设置共同适用的 Cookie，例如仅在所有子域均受信任时为 `portal.example.com` 和 `board.example.com` 设置 `Domain=example.com; Path=/; Secure; HttpOnly; SameSite=Lax`。看板服务能接触该会话和直接登录时提交的密码，请使用受信任的服务与 HTTPS。
+- `POST /api/auth/logout` 接收该 Cookie，注销会话并返回相同名称、域和路径的清除指令。网页退出也会退出主站。桌面直接输入密码登录后，服务会尝试注销临时主站会话。通过浏览器授权时，原网页会话保留。
+- 每次浏览器请求都向主站验证会话。桌面授权后使用独立的 90 天设备会话，无需保存主站密码或 Cookie。主站退出、停用账号或变更用户角色不会自动撤回已签发的设备会话，停用前请在 **账号与安全** 移除该账号的设备。
+
 ### 连接多台电脑与手机
 
-1. 在网页用账号和密码登录。空看板上点 **＋ 新建项目**，输入名称即可创建项目。在侧栏 **账号与安全** 可改密和移除设备，手机端先打开右上角菜单。
-2. 桌面欢迎页点 **登录并同步** 会导入本机缺少的云端项目，已注册项目和保留的本地快照不会被覆盖。服务器地址可直接填写主机名，默认使用 HTTPS。开发测试可显式使用 `http://localhost:18421` 或 `http://127.0.0.1:18421`。
+1. 桌面欢迎页点 **通过网页登录（推荐）**。默认浏览器打开授权页，已登录的用户只需核对设备名称与两端核对码，点 **允许此设备登录**。只批准自己刚发起且核对码一致的请求。未登录时可先登录或在独立模式下首次建号。授权请求有效期为 5 分钟，只能领取一次。
+2. 授权成功后桌面端自动导入本机缺少的云端项目，已注册项目和保留的本地快照不会被覆盖。也可展开 **或直接输入账号密码登录** 并点 **登录并同步**。服务器地址可直接填写主机名，默认使用 HTTPS。开发测试可显式使用 `http://localhost:18421` 或 `http://127.0.0.1:18421`。
 3. 已有本地项目时，点侧栏 **云同步** 或标题栏的状态按钮登录。在 **账号与同步** 中填写设备名称，逐个开启要共享的项目，点 **保存设置** 和 **立即同步**。新建本地项目默认关闭上传。也可以展开 **从云端导入项目** 单独导入。导入的项目不含本地仓库，代码需另行克隆。
-4. 浏览器会话有效期为 30 天，桌面设备会话为 90 天。修改密码后其他会话失效。移除设备或退出登录会停止该设备同步，本机项目仍然保留。离线退出时仍会清除本机登录状态，可从其他设备移除旧会话。切换服务器后需重新选择要上传的项目。
+4. 网页空看板上点 **＋ 新建项目**，输入名称即可创建项目。侧栏 **账号与安全** 可移除设备，手机端先打开右上角菜单。独立模式可在此修改密码，改密后其他会话失效。独立浏览器会话有效期为 30 天，主站会话由主站管理，桌面设备会话为 90 天。移除设备或退出登录会停止该设备同步，本机项目仍然保留。离线退出时仍会清除本机登录状态，可从其他设备移除旧会话。切换服务器后需重新选择要上传的项目。
+
+服务端在私有 `auth.json` 中保存短期授权请求和轮询凭据的摘要。批准后，待领取的设备凭据会暂时以明文保存在请求中，领取时立即删除，超时未领取的请求和对应会话在下次访问时清理。桌面端只在内存中保留待确认请求，取消、关闭登录对话框或退出应用后停止领取。不要分享授权链接、核对码或认证文件。
 
 ### 配置和命令行
 
@@ -188,7 +208,8 @@ python board_cli.py sessions-sync --project demo-app --file sessions.json --devi
 
 桌面服务提供同源 JSON 接口。
 
-- `GET /api/sync/server-status?serverUrl=...` 无凭据探测首次建号状态。`POST /api/sync/setup` 和 `POST /api/sync/login` 接受 `serverUrl`、`username`、`password` 和可选的 `deviceName`。登录时 `importAll` 默认开启。登录响应仅包含公开配置和同步结果。
+- `GET /api/sync/server-status?serverUrl=...` 无凭据探测首次建号状态、主站接入状态和登录链接。`POST /api/sync/setup` 和 `POST /api/sync/login` 接受 `serverUrl`、`username`、`password` 和可选的 `deviceName`。登录时 `importAll` 默认开启。登录响应仅包含公开配置和同步结果。
+- `POST /api/sync/browser-login/start` 接受 `serverUrl` 和可选的 `deviceName`、`importAll`，返回授权链接和核对码。用 `loginId` 调用 `POST /api/sync/browser-login/poll` 获取结果，调用 `POST /api/sync/browser-login/cancel` 取消等待。每个来源地址在 5 分钟内最多发起 20 个授权请求。
 - `POST /api/sync/logout` 退出登录。`POST /api/sync/password` 接受 `currentPassword` 与 `newPassword`。`GET /api/sync/devices` 列出设备，向 `POST /api/sync/devices/revoke` 提交 `id` 可移除对应会话。
 - `GET /api/sync/config` 返回脱敏设置和各项目状态。`POST /api/sync/config` 可提交 `{"projects":{"demo-app":true}}`。`POST /api/sync/now` 接受 `{"project":"demo-app"}` 或 `{"all":true}`。使用 `GET /api/sync/remote-projects` 查找项目，再向 `POST /api/sync/import` 提交 `{"projectId":"demo-app"}`。
 - `GET /api/mcp-info` 返回本机 MCP 启动路径、命令和接入指令。
@@ -228,7 +249,7 @@ python -m tests.edge_sync --screenshots dist/verify-screenshots
 python -m tests.edge_desktop --screenshots dist/verify-v2-ui
 ```
 
-浏览器测试会创建独立的临时用户目录，检查首次添加项目、会话交接、跨项目编辑、同步设置、云端登录和移动端布局。省略 `--screenshots` 即可跳过截图保存。
+浏览器测试会创建独立的临时用户目录，检查首次添加项目、会话交接、跨项目编辑、同步设置、云端登录和移动端布局。同步冒烟测试使用两个独立的 Edge 用户目录和本机模拟主站，验证网页授权、拒绝、取消、角色限制和桌面自动导入。省略 `--screenshots` 即可跳过截图保存。
 
 本机页面加 `?desktopPreview=1` 可预览桌面标题栏。真实桌面窗口通过 `window.releaseBoardDesktop` 提供 `isElectron`、`minimize()`、`toggleMaximize()`、`close()`、`isMaximized()`、`onMaximizedChanged(callback)`、`pickDirectory(defaultPath)`、`openExternal(url)` 和 `getInfo()`。最大化回调接收布尔值，文件夹选择返回路径，取消时返回空值。外部链接仅允许 HTTP 和 HTTPS。`edge_desktop` 在 Edge 中模拟窗口控件和文件夹选择，验证状态筛选和两种主题下的窗口布局。
 

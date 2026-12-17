@@ -450,6 +450,37 @@ class InterfaceTests(ProjectsFixture):
 
         return request
 
+    def test_browser_login_rejects_untrusted_paths_and_never_exposes_pending_secret(self):
+        import secrets
+        request = self.http_client()
+        original = (self.root / "config.json").read_bytes()
+        start, poll, cancel = ("sync/browser-login/" + part for part in ("start", "poll", "cancel"))
+        key = secrets.token_urlsafe(24)
+        ticket = dict(ok=True, loginId=key, pollSecret=secrets.token_urlsafe(32), userCode="ABCD-2345",
+                      expiresIn=300, authorizePath="/?authorize=" + key)
+        body = dict(serverUrl="board.example.com")
+        with patch("sync_engine.SyncClient.start_browser_login") as remote:
+            request(start, body, 403, Origin="https://example.com")
+            request(start, dict(body, importAll=1), 400)
+            request(start, dict(body, serverUrl="http://board.example.com"), 400)
+            remote.assert_not_called()
+            for change in (dict(authorizePath="//example.com"), dict(authorizePath="/?authorize=wrong"),
+                           dict(userCode="123"), dict(expiresIn=True), dict(pollSecret=None)):
+                remote.return_value = dict(ticket, **change)
+                request(start, body, 400)
+            remote.return_value = ticket
+            result = request(start, body)
+        self.assertEqual(result["authorizeUrl"], "https://board.example.com" + ticket["authorizePath"])
+        for visible in (result, request("state"), request("sync/config"), request("config")):
+            self.assertNotIn(ticket["pollSecret"], str(visible))
+        request(poll, dict(loginId=key, pollSecret="override"), 400)
+        request(cancel, {}, 403, Origin="https://example.com")
+        with patch("sync_engine.SyncClient.poll_browser_login", return_value=dict(ok=True, status="approved",
+                                                                                username="Demo", token="invalid")):
+            request(poll, dict(loginId=key), 400)
+        self.assertEqual(request(poll, dict(loginId=key))["status"], "expired")
+        self.assertEqual(original, (self.root / "config.json").read_bytes())
+
     def test_zero_project_startup_and_first_add(self):
         path = self.root / "config.json"
         path.unlink()

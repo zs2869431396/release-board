@@ -29,7 +29,11 @@
   <div id="login" hidden>
     <form id="loginForm" class="welcomePanel">
       <img src="/favicon.ico" width="48" height="48" alt="">
-      <h1 id="loginHeading">登录 Release Board</h1>
+      <div>
+        <h1 id="loginHeading">登录 Release Board</h1>
+        <p id="loginSubtitle" hidden>使用主站账号登录，所有设备自动同步</p>
+      </div>
+      <p id="loginContext" data-icon="screen" hidden>登录后将授权桌面设备连接</p>
       <label><span class="label" id="loginNameLabel">账号</span>
         <input id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"
           maxlength="40" required placeholder="输入账号">
@@ -43,7 +47,24 @@
       </label>
       <p id="loginError" class="error" role="alert" hidden></p>
       <button class="solid" id="loginButton">登录</button>
+      <a id="portalLogin" target="_blank" rel="noopener noreferrer" data-icon="external" hidden>前往主站登录</a>
     </form>
+    <section id="authorization" class="welcomePanel" aria-labelledby="authHeading" aria-live="polite" hidden>
+      <span id="authIcon"></span>
+      <h1 id="authHeading"></h1>
+      <p id="authNote"></p>
+      <div id="approvalDetails" hidden>
+        <strong id="approveDevice"></strong>
+        <div class="matchingCode">核对码：<strong id="approveCode"></strong></div>
+        <span id="approveAccount"></span>
+      </div>
+      <div class="authActions" id="decisions" hidden>
+        <button class="solid" id="approveDeviceLogin">允许此设备登录</button>
+        <button class="outlined" id="denyDeviceLogin">拒绝</button>
+      </div>
+      <button class="solid" id="enterBoard" hidden>进入云端看板</button>
+      <button class="solid" id="switchAccount" hidden>退出并切换账号</button>
+    </section>
   </div>
   <div class="app-shell">
     <aside class="sidebar">
@@ -103,11 +124,12 @@
             <form id="connectForm">
               <div class="connectHeading">
                 <h2 data-icon="cloud"><span>登录账号，多设备自动同步</span></h2>
+                <p class="browserHint">在浏览器中确认账号，即可同步云端项目。</p>
               </div>
               <div id="connectFields" class="credentialFields"></div>
               <p id="connectError" class="error" role="alert" hidden></p>
-              <button class="solid" id="connectSubmit" data-icon="next"><span>登录并同步</span></button>
-              <button type="button" class="accountLink" id="connectMode">首次使用该服务器？创建新账号</button>
+              <button class="solid" id="connectSubmit" hidden disabled data-icon="next"><span>登录并同步</span></button>
+              <button type="button" class="accountLink" id="connectMode" hidden>首次使用该服务器？创建新账号</button>
             </form>
             <div id="connectedWelcome" hidden>
               <h2 data-icon="cloud">已登录 · <span id="connectedName"></span></h2>
@@ -187,23 +209,39 @@
           autocapitalize="none" autocomplete="off" required>
       </span>
     </label>
-    <label><span class="label">账号</span>
-      <span class="welcomeInput" data-icon="user">
-        <input name="username" placeholder="输入账号" autocomplete="username" maxlength="40"
-          autocapitalize="none" spellcheck="false" required>
-      </span>
-    </label>
-    <label><span class="label">密码</span>
-      <span class="welcomeInput" data-icon="key">
-        <input type="password" name="password" placeholder="输入密码" autocomplete="current-password"
-          minlength="6" maxlength="128" required>
-      </span>
-    </label>
-    <label hidden><span class="label">确认密码</span>
-      <span class="welcomeInput" data-icon="key">
-        <input type="password" name="confirmation" autocomplete="new-password" placeholder="再次输入密码">
-      </span>
-    </label>
+    <button type="button" class="solid browserLogin" data-icon="external">通过网页登录（推荐）</button>
+    <button type="button" class="passwordToggle" aria-expanded="false" data-icon="right">
+      <span>或直接输入账号密码登录</span>
+    </button>
+    <fieldset class="credentialFields passwordFields" hidden disabled>
+      <label><span class="label">账号</span>
+        <span class="welcomeInput" data-icon="user">
+          <input name="username" placeholder="输入账号" autocomplete="username" maxlength="40"
+            autocapitalize="none" spellcheck="false" required>
+        </span>
+      </label>
+      <label><span class="label">密码</span>
+        <span class="welcomeInput" data-icon="key">
+          <input type="password" name="password" placeholder="输入密码" autocomplete="current-password"
+            minlength="6" maxlength="128" required>
+        </span>
+      </label>
+      <label hidden><span class="label">确认密码</span>
+        <span class="welcomeInput" data-icon="key">
+          <input type="password" name="confirmation" autocomplete="new-password" placeholder="再次输入密码">
+        </span>
+      </label>
+    </fieldset>
+    <section class="browserWait" role="status" hidden>
+      <span class="waitingIcon" data-icon="external"></span>
+      <h2>请在浏览器中确认登录</h2>
+      <p>核对两端显示的号码一致后，允许此设备登录。</p>
+      <div class="matchingCode">核对码：<strong></strong></div>
+      <div class="authActions">
+        <button type="button" class="outlined reopenBrowser" data-icon="external">重新打开网页</button>
+        <button type="button" class="cancelBrowser">取消</button>
+      </div>
+    </section>
   </template>
   <dialog id="syncDialog" aria-labelledby="syncHeading">
     <form id="syncForm">
@@ -222,7 +260,7 @@
         <input id="deviceName" maxlength="128" autocomplete="off" placeholder="默认使用本机名称">
       </label>
       <div id="dialogLogin" hidden>
-        <button type="submit" class="solid" id="syncLogin">登录并同步</button>
+        <button type="submit" class="solid" id="syncLogin" disabled>登录并同步</button>
         <button type="button" class="accountLink" id="syncMode">首次使用该服务器？创建新账号</button>
       </div>
       <div id="projectSettings" hidden>

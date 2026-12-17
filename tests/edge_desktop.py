@@ -56,8 +56,9 @@ def exercise(page, root, screenshots):
         assert all(sw <= w and sh <= h for sw, w, sh, h in sizes.values()), sizes
         if name.startswith("onboarding"):
             assert js("one('.welcomeIntro').getBoundingClientRect().right <= one('#connectForm').getBoundingClientRect().left")
-            assert js("one('#welcomeLogo').naturalWidth && visible('#connectFields [name=username]')")
+            assert js("one('#welcomeLogo').naturalWidth && visible('#connectFields .passwordToggle')")
             bounds = js("""['#welcomeLogo','#firstProject','#connectFields [name=username]','#connectFields [name=password]',
+              '#connectFields .passwordToggle','#connectFields .browserLogin',
               '#connectFields [name=serverUrl]','#connectFields [name=confirmation]','#connectSubmit','#connectMode'].filter(visible)
               .map(s=>{const r=one(s).getBoundingClientRect();return [r.left,r.top,r.right,r.bottom]})""")
             assert all(0 <= x < right <= sizes["html"][1] and 36 <= y < bottom <= sizes["html"][3]
@@ -78,7 +79,7 @@ def exercise(page, root, screenshots):
         write_json(fresh / "config.json", dict(projects=[], sync=dict(deviceName="开发笔记本")))
         resize(860, 560)
         page.open(welcome + "?desktopPreview=1")
-        until("visible('#titleSync') && visible('#connectSubmit')")
+        until("visible('#titleSync') && visible('#connectFields .browserLogin')")
         assert js("one('#titleSyncLabel').innerText==='仅本地'")
         for personal in (False, True):
             if personal:
@@ -93,24 +94,31 @@ def exercise(page, root, screenshots):
             for theme in ("light", "dark"):
                 resize(860, 560)
                 check_layout(name, theme)
+                assert not js("visible('#connectFields [name=username]') || visible('#connectSubmit')")
+                click("#connectFields .passwordToggle")
+                assert js("visible('#connectFields [name=username]') && visible('#connectSubmit')")
                 click("#connectMode")
                 assert js("visible('#connectFields [name=confirmation]')")
                 check_layout(name + "-setup", theme, capture=theme == "light")
                 resize(1160, 760)
                 check_layout(name + "-setup", theme, capture=False)
                 click("#connectMode")
-                check_layout(name, theme, capture=theme == "light")
+                check_layout(name + "-password", theme, capture=theme == "light")
+                click("#connectFields .passwordToggle")
                 if theme == "light" or not personal:
                     click("#welcomeTheme")
         resize(860, 560)
         click("#titleSync")
         until("visible('#syncFields .serverHint')")
         assert not js("visible('#syncFields [name=serverUrl]')")
+        assert js("visible('#syncFields .browserLogin') && !visible('#syncLogin')")
+        click("#syncFields .passwordToggle")
         click("#syncMode")
         assert js("one('#syncDialog').scrollHeight <= one('#syncDialog').clientHeight")
         click("#closeSync")
         click("#connectFields .changeServer")
         assert js("visible('#connectFields [name=serverUrl]') && one('#connectFields [name=serverUrl]').value === 'https://board.example.com'")
+        click("#connectFields .passwordToggle")
         click("#connectMode")
         check_layout("onboarding-switch", "dark", capture=False)
         click("#connectMode")

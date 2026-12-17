@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const glyph = {
+  external:"M14 4h6v6m0-6L10 14m0-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
   cloud:"M6 18a5 5 0 0 1-.6-9.96A7 7 0 0 1 19 10a4 4 0 0 1-1 8Z",
   layers:"m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
   folder:"M3 19V5a1 1 0 0 1 1-1h5l2.5 3H20a1 1 0 0 1 1 1v2H6l-3 9h16l3-9h-2",
@@ -57,7 +58,8 @@ const drafts=new Map();
 let catalog, model, page="overview", selected=null, saving=0, polling=false, switching=false;
 const refreshing=new Set();
 const activeProject=()=>catalog?.projects.find(p=>p.id===model?.projectId);
-let cloud=false, cloudUsername="", setupRequired=false;
+let cloud=false, cloudUsername="", setupRequired=false, cloudStatus={};
+const authorizeId=new URLSearchParams(location.search).get("authorize");
 const snapshotsOnly=()=>cloud || activeProject()?.repoPath==="";
 const shortTime=value=>value?.slice(5,16).replace("T"," ")||"";
 const hasAzure=()=>model.azureEnabled??Boolean(model.azure);
@@ -91,6 +93,7 @@ async function api(path, payload) {
     ? await response.json() : await response.text();
   if (response.status===404 && path==="auth/status") return {mode:"local"};
   if (cloud && response.status===401 && path!=="auth/login") showLogin();
+  if (cloud && response.status===403 && value.error==="当前主站账号无权访问此看板。") showLogin(false,true);
   if (!response.ok) throw Object.assign(new Error(value.error || `请求失败 (${response.status})`),{status:response.status});
   return value;
 }
@@ -118,11 +121,17 @@ function setupDesktop() {
   if (typeof desktop.isMaximized==="function") Promise.resolve(desktop.isMaximized()).then(setMaximized).catch(report);
 }
 
-function showLogin(setup=false) {
+function showLogin(setup=false,forbidden=false) {
   cloud=true;
   cloudUsername="";
   setupRequired=setup;
   $("loginForm").reset();
+  $("loginSubtitle").hidden=!cloudStatus.externalAuth;
+  $("loginForm").hidden=false;
+  $("authorization").hidden=true;
+  $("loginContext").hidden=authorizeId===null;
+  $("portalLogin").hidden=!(cloudStatus.externalAuth && cloudStatus.loginUrl);
+  if (!$("portalLogin").hidden) $("portalLogin").href=cloudStatus.loginUrl;
   $("loginHeading").textContent=setup?"创建你的云端账号":"登录 Release Board";
   $("loginNameLabel").textContent=setup?"账号名":"账号";
   $("loginButton").textContent=setup?"创建并登录":"登录";
@@ -142,9 +151,84 @@ function showLogin(setup=false) {
   $("reqForm").reset();
   $("search").value="";
   $("content").replaceChildren();
-  $("loginUsername").focus();
   $("cloudUsername").textContent="";
   menu(false);
+  if (forbidden) {
+    authCard("forbidden","当前主站账号无权访问此看板","请切换到有访问权限的主站账号。");
+  } else $("loginUsername").focus();
+}
+
+function authCard(kind,title,note) {
+  document.body.classList.add("starting");
+  document.title=title+" · Release Board";
+  $("login").hidden=$("authorization").hidden=false;
+  $("loginForm").hidden=true;
+  $("authIcon").dataset.kind=kind;
+  $("authIcon").innerHTML=icon(kind==="pending"?"screen":kind==="approved"?"check":"alert");
+  $("authHeading").textContent=title;
+  $("authNote").textContent=note;
+  $("approvalDetails").hidden=$("decisions").hidden=kind!=="pending";
+  $("enterBoard").hidden=kind==="pending" || kind==="forbidden";
+  $("switchAccount").hidden=kind!=="forbidden";
+}
+
+function approvalError(error) {
+  if (error?.status===401 || (error?.status===403 && !$("switchAccount").hidden)) return;
+  if (!error || [404,409].includes(error.status)) {
+    authCard("expired","登录请求已过期或已处理","如需登录，请在桌面端重新发起请求。");
+  } else {
+    authCard("error","暂时无法确认登录","请检查网络后刷新此页面。");
+  }
+}
+
+async function afterSignIn() {
+  if (!cloud || authorizeId===null) return loadBoard();
+  if (!/^[\w-]{32}$/.test(authorizeId)) return approvalError();
+  try {
+    const request=await api("auth/browser/request/"+authorizeId);
+    if (request.status!=="pending") return approvalError();
+    $("approveDevice").textContent=request.deviceName;
+    $("approveCode").textContent=request.userCode;
+    $("approveAccount").textContent="账号："+cloudUsername;
+    authCard("pending","授权桌面设备登录","请确认是你发起的登录，且核对码与桌面端一致。");
+  } catch (error) { approvalError(error) }
+}
+
+async function decideLogin(decision) {
+  $("approveDeviceLogin").disabled=$("denyDeviceLogin").disabled=true;
+  try {
+    const result=await api("auth/browser/approve",{loginId:authorizeId,decision});
+    if (result.status==="approved") {
+      authCard("approved","已授权「"+result.deviceName+"」登录","现在可以关闭此页面，返回桌面端自动同步");
+    } else authCard("denied","已拒绝此设备登录","此设备无法访问你的看板。");
+  } catch (error) { approvalError(error) }
+  finally { $("approveDeviceLogin").disabled=$("denyDeviceLogin").disabled=false }
+}
+
+$("approveDeviceLogin").onclick=()=>decideLogin("approve");
+$("denyDeviceLogin").onclick=()=>decideLogin("deny");
+$("enterBoard").onclick=()=>{
+  const url=new URL(location.href);
+  url.searchParams.delete("authorize");
+  location.replace(url.href);
+};
+
+let returningFromPortal=false;
+$("portalLogin").onclick=()=>{ returningFromPortal=true };
+window.addEventListener("focus",async()=>{
+  if (!returningFromPortal || $("login").hidden || $("loginForm").hidden) return;
+  returningFromPortal=false;
+  try { await startSession() }
+  catch { $("loginError").textContent="无法连接服务器，请刷新后重试。"; $("loginError").hidden=false }
+});
+
+async function startSession() {
+  cloudStatus=await api("auth/status");
+  cloud=cloudStatus.mode==="cloud";
+  if (cloud && !cloudStatus.authenticated) return showLogin(cloudStatus.setupRequired,cloudStatus.forbidden);
+  cloudUsername=cloudStatus.username||"";
+  setupDesktop();
+  await afterSignIn();
 }
 
 async function loadBoard() {
@@ -154,6 +238,9 @@ async function loadBoard() {
 }
 
 function setCredentials(name,password,confirmation,setup) {
+  name.maxLength=setup?40:256;
+  password.minLength=setup?6:1;
+  password.maxLength=setup?128:1024;
   name.placeholder=setup?"2–40 位，字母、数字或 _ . -":"输入账号";
   password.placeholder=setup?"6–128 个字符":"输入密码";
   password.autocomplete=setup?"new-password":"current-password";
@@ -172,7 +259,7 @@ $("loginForm").onsubmit=async event=>{
     const session=await api(setupRequired?"auth/setup":"auth/login",{username:$("loginUsername").value.trim(),password});
     cloudUsername=session.username;
     $("loginForm").reset();
-    await loadBoard();
+    await afterSignIn();
   } catch (error) {
     if (error.status===409) showLogin();
     $("loginError").hidden=false;
@@ -185,9 +272,12 @@ async function cloudLogout() {
     await reqWrites;
     await api("auth/logout",{});
     showLogin();
-  } catch (error) { report(error) }
+  } catch (error) {
+    if (!$("switchAccount").hidden) $("authNote").textContent="退出失败，请稍后重试。";
+    else report(error);
+  }
 }
-$("logout").onclick=$("emptyLogout").onclick=cloudLogout;
+$("logout").onclick=$("emptyLogout").onclick=$("switchAccount").onclick=cloudLogout;
 
 function menu(open) {
   $("menu").setAttribute("aria-expanded",String(open));
@@ -785,16 +875,11 @@ async function poll() {
   const id=model?.projectId;
   const busy=()=>switching || saving || refreshing.has(id) || editing() || id!==model?.projectId ||
     !$("login").hidden || document.querySelector("dialog[open]");
-  if (polling || busy()) return;
+  if (polling || busy() || browserAttempt) return;
   polling=true;
   try {
     if (!model) {
-      const status=await api("auth/status");
-      cloud=status.mode==="cloud";
-      if (cloud && !status.authenticated) return showLogin(status.setupRequired);
-      cloudUsername=status.username||"";
-      setupDesktop();
-      await loadBoard();
+      await startSession();
       return;
     }
     const health=await api("health");
@@ -976,37 +1061,145 @@ function renderSyncStatus() {
   $("titleSync").title=$("syncSettings").title=error || (synced?"上次云同步 "+stamp:active?"已启用，等待首次同步":"账号与同步");
 }
 
+async function refreshAfterLogin() {
+  const current=model.projectId;
+  await switchProject(current,await api("projects"));
+  if (current!==model.projectId) return;
+  if (model.projectId) accept(await projectApi("state"));
+  else {
+    model=await api("state");
+    renderProjects();
+  }
+}
+
+let browserAttempt=null;
+function stopBrowserLogin(cancel=true) {
+  const attempt=browserAttempt;
+  if (!attempt) return;
+  browserAttempt=null;
+  clearTimeout(attempt.timer);
+  attempt.reset();
+  if (cancel) api("sync/browser-login/cancel",{loginId:attempt.loginId}).catch(()=>{});
+}
+
+async function openBrowser(url) {
+  if (desktop?.openExternal) {
+    if (await desktop.openExternal(url)===false) throw new Error("无法打开浏览器，请重试。");
+  } else window.open(url,"_blank","noopener");
+}
+
+async function pollBrowserLogin(attempt) {
+  if (browserAttempt!==attempt) return;
+  try {
+    const result=await api("sync/browser-login/poll",{loginId:attempt.loginId});
+    if (browserAttempt!==attempt) return;
+    if (result.status==="pending") {
+      attempt.timer=setTimeout(()=>pollBrowserLogin(attempt),1500);
+      return;
+    }
+    stopBrowserLogin(false);
+    if (result.status!=="approved") {
+      attempt.error(result.status==="denied"?"已拒绝登录。":"登录请求已过期，请重新登录。");
+      return;
+    }
+    syncDialog.close();
+    await refreshAfterLogin();
+    const issue=result.warning||result.results?.find(row=>!row.ok)?.error;
+    toast("已通过网页登录为 "+result.sync.username+(issue?" · "+issue:""),!!issue);
+  } catch (error) {
+    if (browserAttempt===attempt) {
+      stopBrowserLogin();
+      attempt.error(error instanceof TypeError?"无法连接，请检查网络后重试。":error.message);
+    } else if (!browserAttempt) report(error);
+  }
+}
+
 function credentialForm(prefix) {
   const form=$(prefix+"Form"), fields=$(prefix+"Fields"), mode=$(prefix+"Mode");
   fields.append($("credentialTemplate").content.cloneNode(true));
   const {serverUrl,username,password,confirmation}=form.elements;
-  const hint=fields.querySelector(".serverHint");
-  const welcome=prefix==="connect";
-  const submit=welcome?$("connectSubmit").querySelector("span"):$("syncLogin");
+  const hint=fields.querySelector(".serverHint"), passwords=fields.querySelector(".passwordFields");
+  const toggle=fields.querySelector(".passwordToggle"), browser=fields.querySelector(".browserLogin");
+  const wait=fields.querySelector(".browserWait"), welcome=prefix==="connect";
+  const button=welcome?$("connectSubmit"):$("syncLogin"), submit=welcome?button.querySelector("span"):button;
+  const options=()=>({serverUrl:serverUrl.value.trim(),deviceName:welcome?model.sync.deviceName:$("deviceName").value.trim(),
+    importAll:!model.projectId});
   let setup=false;
+  function message(text="") {
+    if (!welcome) return syncMessage(text,true);
+    $("connectError").hidden=!text;
+    $("connectError").textContent=text;
+  }
   function changeMode(create) {
     setup=create;
     setCredentials(username,password,confirmation,create);
     mode.textContent=create?"已有账号？返回登录":"首次使用该服务器？创建新账号";
     submit.textContent=create?"创建并登录":"登录并同步";
-    if (welcome) {
-      form.querySelector("h2 span").textContent=create?"创建你的云端账号":"登录账号，多设备自动同步";
-      $("connectError").hidden=true;
-    } else {
-      $("syncHeading").querySelector("span").textContent=create?"创建你的云端账号":"账号与同步";
-      syncMessage();
-    }
+    const heading=welcome?form.querySelector("h2 span"):$("syncHeading").querySelector("span");
+    heading.textContent=create?"创建你的云端账号":welcome?"登录账号，多设备自动同步":"账号与同步";
+    message();
+  }
+  function direct(expanded) {
+    changeMode(false);
+    passwords.hidden=passwords.disabled=button.disabled=button.hidden=mode.hidden=!expanded;
+    if (!welcome) $("dialogLogin").hidden=!expanded;
+    browser.hidden=expanded;
+    toggle.setAttribute("aria-expanded",String(expanded));
+    toggle.querySelector("span").textContent=expanded?"返回网页登录":"或直接输入账号密码登录";
+    form.classList.toggle("directLogin",expanded);
   }
   mode.onclick=()=>changeMode(!setup);
+  toggle.onclick=()=>{
+    direct(passwords.hidden);
+    if (!passwords.hidden) (serverUrl.value?username:serverUrl).focus();
+  };
   hint.querySelector("button").onclick=()=>{
     hint.hidden=true;
     serverUrl.closest("label").hidden=false;
     serverUrl.select();
   };
-  serverUrl.oninput=()=>{ password.value=confirmation.value="" };
+  serverUrl.oninput=()=>{ password.value=confirmation.value=""; message() };
+  function busy(active) {
+    browser.disabled=toggle.disabled=$("titleSync").disabled=active;
+    serverUrl.readOnly=hint.querySelector("button").disabled=active;
+    if (welcome) $("firstProject").disabled=active;
+    else $("deviceName").readOnly=active;
+  }
+  function reset() {
+    busy(false);
+    form.classList.remove("waiting");
+    wait.hidden=true;
+    wait.querySelector(".matchingCode strong").textContent="";
+    wait.querySelector(".reopenBrowser").onclick=null;
+    if (!welcome) $("deviceLabel").hidden=false;
+  }
+  browser.onclick=async()=>{
+    if (browserAttempt || !serverUrl.reportValidity()) return;
+    const attempt={form,reset,error:message};
+    browserAttempt=attempt;
+    message();
+    busy(true);
+    try {
+      const ticket=await api("sync/browser-login/start",options());
+      if (attempt!==browserAttempt) return;
+      attempt.loginId=ticket.loginId;
+      wait.querySelector(".matchingCode strong").textContent=ticket.userCode;
+      form.classList.add("waiting");
+      wait.hidden=false;
+      if (!welcome) $("deviceLabel").hidden=true;
+      wait.querySelector(".reopenBrowser").onclick=()=>openBrowser(ticket.authorizeUrl).catch(report);
+      await openBrowser(ticket.authorizeUrl);
+      if (attempt===browserAttempt) attempt.timer=setTimeout(()=>pollBrowserLogin(attempt),1500);
+    } catch (error) {
+      if (attempt!==browserAttempt) return;
+      stopBrowserLogin();
+      message(error instanceof TypeError?"无法连接，请检查网络后重试。":error.message);
+    }
+  };
+  wait.querySelector(".cancelBrowser").onclick=()=>stopBrowserLogin();
   return {
     fill(sync) {
-      changeMode(false);
+      direct(false);
       username.value=sync.username;
       serverUrl.value=sync.serverUrl||sync.defaultServerUrl;
       hint.hidden=!sync.defaultServerUrl;
@@ -1015,24 +1208,19 @@ function credentialForm(prefix) {
     },
     clear() { password.value=confirmation.value="" },
     async submit() {
+      if (passwords.hidden) return browser.click();
       if (setup && confirmation.value!==password.value) throw new Error("两次输入的密码不一致。");
-      const data={serverUrl:serverUrl.value.trim(),username:username.value.trim(),password:password.value,
-        deviceName:welcome?model.sync.deviceName:$("deviceName").value.trim(),importAll:welcome};
+      const data={...options(),username:username.value.trim(),password:password.value};
       try {
         const result=await api(setup?"sync/setup":"sync/login",data);
         password.value=confirmation.value="";
-        await switchProject(model.projectId,await api("projects"));
-        if (model.projectId) accept(await projectApi("state"));
-        else {
-          model=await api("state");
-          renderProjects();
-        }
+        await refreshAfterLogin();
         const issue=result.warning||result.results?.find(row=>!row.ok)?.error;
-        const message=issue || (result.imported?("已登录，导入 "+result.imported+" 个项目"):"已登录");
-        if (welcome) toast(message,!!issue);
+        const notice=issue || (result.imported?("已登录，导入 "+result.imported+" 个项目"):"已登录");
+        if (welcome) toast(notice,!!issue);
         else {
           fillSync(await syncConfig());
-          syncMessage(message,!!issue);
+          syncMessage(notice,!!issue);
         }
       } catch (error) {
         if (error.status===409 && setup) changeMode(false);
@@ -1073,7 +1261,7 @@ $("connectForm").onsubmit=async event=>{
   } finally {
     saving--;
     $("welcomeLocal").inert=false;
-    $("connectSubmit").disabled=false;
+    $("connectSubmit").disabled=$("connectSubmit").hidden;
     if (label.textContent==="正在连接…") label.textContent=original;
   }
 };
@@ -1115,6 +1303,12 @@ function fillSync({sync,projects=[]}) {
   $("syncHeading").querySelector("span").textContent=cloud?"账号与安全":"账号与同步";
   $("syncFields").hidden=$("syncFields").disabled=$("dialogLogin").hidden=$("syncLogin").disabled=signed;
   $("accountHeader").hidden=$("devicesPanel").hidden=!signed;
+  $("changePassword").hidden=!cloud || !!cloudStatus.externalAuth;
+  if (!cloud && signed) {
+    api("sync/server-status?serverUrl="+encodeURIComponent(sync.serverUrl)).then(status=>{
+      if (sync===model?.sync) $("changePassword").hidden=!!status.externalAuth;
+    }).catch(()=>{ if (sync===model?.sync) $("changePassword").hidden=false });
+  }
   $("deviceLabel").hidden=$("syncActions").hidden=cloud;
   $("projectSettings").hidden=$("importPanel").hidden=$("syncNow").hidden=$("saveSync").hidden=cloud||!signed;
   $("accountName").textContent=name;
@@ -1141,11 +1335,11 @@ function syncConfig(body) {
 }
 
 async function openSync() {
-  if (!model || switching || syncBusy || syncDialog.open) return;
+  if (!model || switching || syncBusy || syncDialog.open || browserAttempt) return;
   try {
     const project=model.projectId;
     const settings=cloud?{}:await syncConfig();
-    if (project!==model?.projectId || syncDialog.open) return;
+    if (project!==model?.projectId || syncDialog.open || browserAttempt) return;
     fillSync(settings);
     const sync=settings.sync;
     const error=sync?.expired?"登录已失效，请重新登录":sync?.projectSyncEnabled && sync.enabled && sync.lastSyncError;
@@ -1223,7 +1417,11 @@ $("passwordForm").onsubmit=async event=>{
     if ($("devicesPanel").open) await syncAction("",devices);
     syncMessage("密码已修改。其他设备需重新登录。");
   } catch (err) {
-    if (!cloud && err.status===401) {
+    if (err.message==="密码由主站账号统一管理，请前往主站修改。") {
+      passwordDialog.close();
+      $("changePassword").hidden=true;
+      syncMessage(err.message);
+    } else if (!cloud && err.status===401) {
       passwordDialog.close();
       fillSync(await syncConfig());
       syncMessage(err.message,true);
@@ -1248,6 +1446,7 @@ $("titleSync").onclick=$("openAccount").onclick=$("syncSettings").onclick=openSy
 $("closeSync").onclick=()=>syncDialog.close();
 syncDialog.oncancel=event=>{ if (syncBusy) event.preventDefault() };
 syncDialog.onclose=()=>{
+  if (browserAttempt?.form===syncForm) stopBrowserLogin();
   dialogCredentials.clear();
   if (syncDialog.contains($("toast"))) document.body.append($("toast"));
 };

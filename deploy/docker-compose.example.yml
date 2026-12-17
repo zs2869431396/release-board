@@ -9,6 +9,15 @@ services:
       # Alternatively supply both environment variables for one-time initialization.
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Optional shared portal login. Empty base URL keeps the standalone owner above.
+      # Use a trusted internal endpoint or HTTPS, e.g. https://portal.example.com
+      EXTERNAL_AUTH_BASE_URL: ${EXTERNAL_AUTH_BASE_URL:-}
+      # Forward only this session cookie. The portal controls its Domain and Path.
+      EXTERNAL_AUTH_COOKIE: ${EXTERNAL_AUTH_COOKIE:-session}
+      # Optional public sign-in link, e.g. https://portal.example.com/login
+      EXTERNAL_AUTH_LOGIN_URL: ${EXTERNAL_AUTH_LOGIN_URL:-}
+      # Comma-separated roles (e.g. admin,owner). Empty allows all active portal users.
+      EXTERNAL_AUTH_ALLOWED_ROLES: ${EXTERNAL_AUTH_ALLOWED_ROLES:-}
       # Optional during migration of old Bearer clients only. Remove after signing in on each device.
       # SYNC_TOKEN: ${SYNC_TOKEN:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-0}
