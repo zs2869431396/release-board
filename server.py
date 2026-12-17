@@ -9,8 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from scanner import ScanError, detect_project
 from state_store import (Board, Busy, Locked, ROOT, SYNC_DEFAULTS, add_project, default_data_root,
-                         empty_state, load_config, project_list, public_sync, remove_project, render,
-                         render_requirements, render_weekly_report, safe, view)
+                         empty_state, load_config, project_list, public_project, public_sync, remove_project, render,
+                         render_requirements, render_weekly_report, safe, update_project, view)
 from sync_engine import (BackgroundSync, SyncClient, cancel_browser_login, expire_session, import_remote_project,
                          list_remote_projects, login, logout, poll_browser_login, save_sync_config, server_status,
                          start_browser_login, sync_all, sync_config, sync_project, test_connection, updated_options)
@@ -75,7 +75,8 @@ class Handler(BaseHandler):
         self.reply(result, 200 if result["ok"] else result.get("status", 400))
 
     def saved(self, board, model):
-        self.server.cloud.submit(board)
+        if board.sync_enabled:
+            self.server.cloud.submit(board)
         self.reply(model)
 
     def handle_request(self):
@@ -166,11 +167,14 @@ class Handler(BaseHandler):
                 return self.reply(detect_project(body["repoPath"]))
             if route == "/api/projects/add":
                 return self.reply(add_project(root, body))
-            if route == "/api/projects/update":
-                if body.keys() != {"id", "syncEnabled"}:
-                    raise ValueError("请提供项目 ID 和同步开关。")
-                save_sync_config(root, {"projects": [body]})
-                return self.reply(body)
+            if route in ("/api/projects/update", "/api/projects"):
+                if project is not None and project != body.get("id"):
+                    raise ValueError("项目选择不一致。")
+                if body.keys() == {"id", "syncEnabled"}:
+                    save_sync_config(root, {"projects": [body]})
+                    return self.reply(body)
+                board = update_project(root, body)
+                return self.saved(board, public_project(board.config))
             if route == "/api/projects/delete":
                 if body.keys() not in ({"id"}, {"project"}):
                     raise ValueError("请提供要移除的项目 ID。")
@@ -204,7 +208,7 @@ class Handler(BaseHandler):
             if route == "/api/refresh":
                 if body.keys() - {"fetch", "azure"} or any(type(v) is not bool for v in body.values()):
                     raise ValueError("fetch 和 azure 必须为布尔值。")
-                return self.saved(board, board.sync(fetch=body.get("fetch", True), include_azure=body.get("azure", True)))
+                return self.saved(board, board.refresh(fetch=body.get("fetch", True), include_azure=body.get("azure", True)))
             if route in ("/api/branches/annotate", "/api/prod/annotate"):
                 group = "branches" if route == "/api/branches/annotate" else "prodItems"
                 return self.saved(board, board.annotate(group, body.pop("key", None), body, by="user", existing=True))

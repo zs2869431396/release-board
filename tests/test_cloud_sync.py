@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -23,7 +24,7 @@ import server
 import sync_server
 from state_store import Board, Locked, ROOT, load_config, normalize_config, write_json
 from sync_engine import EXPIRED, SyncClient, login, merge_project_state, scrub_project_payload, sync_project
-from tests.test_release_board import facts
+from tests.test_release_board import facts, t3_database
 from tests.test_v2 import git, make_repo
 
 
@@ -76,7 +77,7 @@ class MergeTests(unittest.TestCase):
                 for i in range(100)]
         later = dict(rows[-1], updatedAt="2026-01-01T02:00:00Z")
         merged = merge_project_state(dict(recentSessions=rows), dict(recentSessions=[later, dict(later, deviceId="b")]))
-        self.assertEqual(len(merged["recentSessions"]), 80)
+        self.assertEqual(len(merged["recentSessions"]), 60)
         self.assertEqual({r["deviceId"] for r in merged["recentSessions"][:2]}, {"a", "b"})
         self.assertEqual(merged, merge_project_state(merged, dict(recentSessions=rows)))
 
@@ -92,6 +93,26 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(cleaned["recentSessions"][0]["environmentId"], "dev")
         self.assertEqual(cleaned["recentSessions"][1], data["recentSessions"][1])
         self.assertEqual(cleaned["deviceSnapshots"]["a"]["environments"]["qa"], {"sourceSha": "abc"})
+
+    def test_session_wire_allowlist_scrubs_paths_and_credentials(self):
+        item = dict(sessionId="one", sessionTitle="搜索", deviceId="desk", deviceName="开发机", status="进行中",
+                    branch="feat/search", agent="Codex", updatedAt="2026-01-01T01:00:00Z")
+        secret = secrets.token_hex()
+        unsafe = dict(item, sessionTitle="file:///tmp/" + secret, agent="Bearer " + secret,
+                      branch="api-key=" + secret, deviceName=str(ROOT / secret), sessionId="token=" + secret)
+        payload = scrub_project_payload(dict(recentSessions=[dict(item, messages=[secret], cwd=secret), unsafe]))
+        self.assertEqual(payload["recentSessions"][0], item)
+        self.assertNotIn(secret, str(payload))
+
+    def test_newer_snapshot_expires_only_live_scans_and_keeps_manual_activity(self):
+        session = dict(deviceId="a", status="进行中", updatedAt="2026-01-01T10:00:00Z")
+        older = dict(deviceSnapshots={"a": dict(syncedAt="2026-01-01", liveT3Sessions=["auto"])},
+                     recentSessions=[dict(session, sessionId="auto"), dict(session, sessionId="manual")])
+        newer = dict(deviceSnapshots={"a": dict(syncedAt="2026-01-02")})
+        shared = merge_project_state(older, newer)
+        self.assertEqual([r["sessionId"] for r in shared["recentSessions"]], ["manual"])
+        self.assertEqual(shared, merge_project_state(newer, older))
+        self.assertEqual(shared, merge_project_state(shared, older))
 
     def test_config_defaults_and_weak_server_token(self):
         defaults = normalize_config({"projects": []})["sync"]
@@ -179,7 +200,7 @@ class CloudTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.cloud = self.root / "cloud"
         self.enterContext(patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN="",
-                                    EXTERNAL_AUTH_BASE_URL=""))
+                                    EXTERNAL_AUTH_BASE_URL="", T3_USERDATA_DIR=str(self.root / "t3")))
         self.credentials = dict(username="Board.Owner", password=secrets.token_urlsafe())
         self.token = secrets.token_urlsafe()
         self.remote = self.start(sync_server.create_server("127.0.0.1", 0, data_dir=self.cloud, token=self.token,
@@ -442,6 +463,69 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(b.read()["requirements"], [])
         self.assertIn(row["id"], b.read()["deletedRequirements"])
         self.assertEqual(b.create_requirement(dict(title="next"))["requirements"][0]["id"], "REQ-002")
+
+    def test_bind_imported_project_refreshes_and_publishes_git_and_t3(self):
+        other = self.device("other")
+        other.create_requirement(dict(title="已有需求"))
+        other.sync_sessions([dict(sessionId="shared-id", sessionTitle="另一台设备的会话")])
+        self.push(other)
+        root = self.root / "new"
+        root.mkdir()
+        local = self.start(server.create_server(root=root, port=0))
+        self.request("/api/sync/setup", dict(self.credentials, serverUrl=self.url, deviceName="开发机"), target=local)
+        self.request("/api/sync/import", dict(projectId="demo"), target=local)
+        self.assertEqual(Board(root).config["repoPath"], "")
+        repo = make_repo(root / "different-name")
+        git(repo, "branch", "main", "stable")
+        git(repo, "branch", "qa", "integration")
+        secret = secrets.token_hex()
+        db_path = t3_database(self.root / "t3", {"p": repo}, [
+            dict(thread_id="shared-id", title="联调", default_provider="codex-" + secret, branch="feat/demo",
+                 payload={"messages": [secret]}),
+            dict(thread_id="child", title="子任务", payload={"lineage": {"parentThreadId": "shared-id"}})],
+            [("shared-id", 1, "running"), ("child", 1, "running")])
+
+        def submit(route, body):
+            # Wait for the real background client to finish its loopback request.
+            finished = threading.Event()
+            run = local.cloud._run
+
+            def observed(board):
+                try:
+                    run(board)
+                finally:
+                    finished.set()
+
+            with patch.object(local.cloud, "_run", observed):
+                result = self.request(route, body, target=local)
+                self.assertTrue(finished.wait(5))
+            return result
+
+        bound = submit("/api/projects", dict(id="demo", repoPath=str(repo / "sub")))
+        self.assertEqual((bound["id"], bound["name"], bound["repoPath"]), ("demo", "Demo", str(repo)))
+        self.assertEqual((bound["qaBranch"], bound["mainBranch"], bound["syncEnabled"]), ("qa", "main", True))
+        self.assertEqual(len(load_config(root)["projects"]), 1)
+        self.assertEqual(Board(root).read()["requirements"][0]["title"], "已有需求")
+        self.push(other)
+        web = self.request("/api/state?project=demo", headers=self.auth)
+        self.assertNotIn(secret, str(web))
+        self.assertNotIn(repo.name, str(web))
+        for state in (web, other.model(), Board(root).model()):
+            self.assertEqual(len(state["recentSessions"]), 3)
+            row = next(s for s in state["recentSessions"] if s["deviceName"] == "开发机" and s["sessionId"] == "shared-id")
+            self.assertEqual((row["sessionTitle"], row["agent"], row["branch"], row["status"]),
+                             ("联调", "Codex", "feat/demo", "进行中"))
+            self.assertEqual(state["deviceSnapshots"][row["deviceId"]]["branches"][0]["key"], "feat/demo")
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES('shared-id',2,'failed')")
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES('child',2,'completed')")
+        submit("/api/refresh", dict(project="demo", fetch=False, azure=False))
+        # A device still holding the running child must not put it back on the board.
+        self.push(other)
+        for state in (self.request("/api/state?project=demo", headers=self.auth), other.model(), Board(root).model()):
+            rows = state["recentSessions"]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(next(r["status"] for r in rows if r["deviceName"] == "开发机"), "出错")
 
     def test_real_local_branches_sessions_cli_and_cloud_only_import(self):
         a, b = self.device("A"), self.device("B")

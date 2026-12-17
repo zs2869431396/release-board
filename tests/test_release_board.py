@@ -2,12 +2,13 @@ import io
 import json
 import os
 import secrets
+import sqlite3
 import struct
 import subprocess
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +24,7 @@ class Fixture(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.enterContext(patch.dict(os.environ, T3_USERDATA_DIR=str(self.root / "t3")))
         azure = dict(qa=dict(name="vm-demo-qa", resourceGroup="rg-demo-qa"),
                      prod=dict(name="vm-demo-prod", resourceGroup="rg-demo-prod"),
                      previewGroups=["rg-demo-east", "rg-demo-west"], previewPrefix="vm-demo-preview-")
@@ -33,6 +35,136 @@ class Fixture(unittest.TestCase):
                            obsidianMemoPath=str(self.root / "memo.md"),
                            obsidianRequirementsPath=str(self.root / "requirements.md"))
         self.board = Board(self.root, self.config)
+
+
+def t3_database(directory, projects, threads, runs=(), *, legacy=False):
+    """Create a disposable T3 projection without touching an installed client."""
+    directory.mkdir(exist_ok=True)
+    path = directory / "statev2.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        db.executemany("INSERT INTO projection_projects VALUES(?,?,NULL)", [(k, str(p)) for k, p in projects.items()])
+        table = "projection_threads" if legacy else "orchestration_v2_projection_threads"
+        db.execute(f"""CREATE TABLE {table}(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+                     default_provider TEXT, branch TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT,
+                     payload_json TEXT)""")
+        for row in threads:
+            values = dict(project_id="p", title="", default_provider=None, branch=None, archived_at=None,
+                          deleted_at=None, updated_at="2026-01-01T00:00:00Z")
+            values.update(row)
+            values["payload_json"] = row.get("payload_json", json.dumps(row.get("payload", {})))
+            db.execute(f"""INSERT INTO {table} VALUES(:thread_id,:project_id,:title,:default_provider,:branch,
+                          :updated_at,:archived_at,:deleted_at,:payload_json)""", values)
+        if not legacy:
+            db.execute("""CREATE TABLE orchestration_v2_projection_runs(
+                        thread_id TEXT, ordinal INTEGER, status TEXT, PRIMARY KEY(thread_id, ordinal))""")
+            db.executemany("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?)", runs)
+    return path
+
+
+class T3SessionTests(Fixture):
+    def test_projection_filters_latest_run_status_and_providers(self):
+        instance = "00000000-1111-2222-3333-444444444444"
+        child = "thread:delegated-task:"
+        threads = [
+            dict(thread_id="a", default_provider="antigravity-" + instance, archived_at="yesterday"),
+            dict(thread_id="b", payload={"modelSelection": {"instanceId": "codex-account"}}),
+            dict(thread_id="c", archived_at="today", payload={"modelSelection": {"model": "claude-dev"}}),
+            dict(thread_id="d", default_provider="cursor-alt", payload={"settledAt": "today"}),
+            dict(thread_id="e", default_provider=instance, payload_json="{"),
+            dict(thread_id=child + "active", default_provider="opencode-1"),
+            dict(thread_id=child + "done"),
+            dict(thread_id="sub", payload={"lineage": {"parentThreadId": "a"}}),
+            dict(thread_id="starting", default_provider="pi-dev", payload={"lineage": {"kind": "delegated-task"}}),
+            dict(thread_id="gone", deleted_at="today"),
+            dict(thread_id="removed-project", project_id="removed"),
+        ]
+        path = t3_database(self.root / "t3", {"p": self.root, "removed": self.root}, threads, [
+            ("a", 7, "in_progress"), ("a", 1, "failed"), ("b", 1, "failed"),
+            (child + "active", 1, "running"), (child + "done", 2, "completed"),
+            (child + "done", 1, "running"), ("starting", 1, "starting")])
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE projection_projects SET deleted_at='today' WHERE project_id='removed'")
+        before = path.read_bytes()
+        rows = scanner.scan_t3_sessions(self.root)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn(instance, str(rows))
+        self.assertNotIn("account", str(rows))
+        self.assertEqual({r["sessionId"]: (r["agent"], r["status"]) for r in rows}, {
+            "a": ("Antigravity", "进行中"), "b": ("Codex", "出错"), "c": ("Claude", "已归档"),
+            "d": ("Cursor", "已完结"), "e": ("T3 Code", "待继续"),
+            child + "active": ("OpenCode", "进行中"), "starting": ("Pi", "进行中")})
+
+    def test_only_safe_metadata_and_chronological_limit(self):
+        hidden = secrets.token_hex()
+        payload = dict(title="  整理\n文档 ", branch="feat/search", messages=[dict(text=hidden)],
+                       cwd=str(self.root), modelSelection=dict(instanceId=hidden, model="gpt-5-codex"))
+        threads = [dict(thread_id="new", payload=payload, updated_at="2026-02-02T02:00:00Z"),
+                   dict(thread_id="old", updated_at="2026-02-02T09:00:00+08:00"),
+                   dict(thread_id="bad", updated_at="not a date", payload_json="[]")]
+        threads.extend(dict(thread_id=str(i), title=title, branch="secret=" + hidden)
+                       for i, title in enumerate([f"查看 {self.root}", "/tmp/" + hidden, "file:///tmp/" + hidden,
+                                                  "Bearer " + hidden, "https://user:" + hidden + "@example.org"]))
+        t3_database(self.root / "t3", {"p": self.root}, threads)
+        rows = scanner.scan_t3_sessions(self.root)
+        self.assertEqual(scanner.scan_t3_sessions(self.root, limit=2), rows[:2])
+        self.assertEqual([r["sessionId"] for r in rows[:2]], ["new", "old"])
+        self.assertEqual(set(rows[0]), {"sessionId", "sessionTitle", "agent", "status", "branch", "updatedAt"})
+        self.assertEqual((rows[0]["sessionTitle"], rows[0]["branch"], rows[0]["agent"]),
+                         ("整理 文档", "feat/search", "Codex"))
+        self.assertEqual(rows[1]["sessionTitle"], "未命名会话")
+        self.assertNotIn(hidden, str(rows))
+        self.assertNotIn(self.root.name, str(rows))
+        self.assertEqual(scanner.scan_t3_sessions(self.root, limit=0), [])
+
+    def test_legacy_without_payload_or_runs_and_read_only_access(self):
+        directory = self.root / "test # data"
+        path = t3_database(directory, {"p": self.root}, [dict(thread_id=str(i)) for i in range(30)], legacy=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("ALTER TABLE projection_threads DROP COLUMN payload_json")
+        connect = sqlite3.connect
+        queries = []
+
+        def readonly(database, **kwargs):
+            self.assertTrue(kwargs["uri"])
+            self.assertTrue(database.endswith("?mode=ro"))
+            db = connect(database, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch("scanner.sqlite3.connect", side_effect=readonly):
+            rows = scanner.scan_t3_sessions(self.root, userdata_dir=directory)
+        self.assertEqual(len(rows), 25)
+        self.assertIn("query_only", queries[0].lower())
+
+    def test_absent_locked_or_invalid_projection_is_optional(self):
+        directory = self.root / "t3"
+        self.assertEqual(scanner.scan_t3_sessions(self.root), [])
+        self.assertFalse(directory.exists())
+        path = t3_database(directory, {"p": self.root}, [dict(thread_id="a")])
+        for repo in ("", None, self.root / "missing"):
+            self.assertEqual(scanner.scan_t3_sessions(repo), [])
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(scanner.scan_t3_sessions(self.root), [])
+        path.write_bytes(b"not a database")
+        with patch("scanner.scan", return_value=facts()):
+            self.assertTrue(self.board.sync()["myUnmergedBranches"])
+            self.assertEqual(self.board.read()["recentSessions"], [])
+
+    def test_home_fallback_and_limit_after_filtering_many_children(self):
+        root = self.root / "home"
+        directory = root / ".t3" / "userdata"
+        directory.mkdir(parents=True)
+        rows = [dict(thread_id=f"thread:delegated-task:{n}", updated_at="2026-04-02") for n in range(35)]
+        rows.extend([dict(thread_id="first", title="x" * 300, updated_at="2026-04-01"),
+                     dict(thread_id="second", updated_at="2026-03-01")])
+        checkout = str(self.root)
+        t3_database(directory, {"p": checkout.upper() if os.name == "nt" else checkout}, rows)
+        with patch("scanner.Path.home", return_value=root), patch.dict(os.environ, T3_USERDATA_DIR=""):
+            sessions = scanner.scan_t3_sessions(checkout, limit=1)
+        self.assertEqual([row["sessionId"] for row in sessions], ["first"])
+        self.assertEqual(len(sessions[0]["sessionTitle"]), 200)
 
 
 class HistoryTests(Fixture):

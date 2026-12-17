@@ -6,12 +6,14 @@ import socket
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 import scanner
+from scanner import safe
 
 ROOT = Path(__file__).resolve().parent
 
@@ -36,6 +38,7 @@ MILESTONES = {"doing": "startedAt", "testing": "testingAt", "done": "doneAt"}
 SESSION_FIELDS = ("agent", "sessionTitle", "sessionId")
 DOC_FIELDS = ("obsidianMemoPath", "obsidianRequirementsPath")
 SYNC_DEFAULTS = dict(enabled=False, serverUrl="", username="", token="", deviceId="", deviceName="", timeoutSeconds=10)
+SHARED_SESSION_LIMIT = 60
 
 
 class Busy(Exception):
@@ -283,13 +286,17 @@ def resolve_project(settings, project=None, repo_path=None):
     raise ValueError("找不到指定项目。")
 
 
-def project_list(settings):
+def public_project(item):
     # Azure resource details and Obsidian destinations stay in the local config.
+    fields = ("id", "name", "repoPath", "qaBranch", "mainBranch", "syncEnabled")
+    return dict({k: item[k] for k in fields}, ownerAuthors=item.get("ownerAuthors", []))
+
+
+def project_list(settings):
     if not settings["projects"]:
         return dict(defaultProjectId=None, projects=[])
-    fields = ("id", "name", "repoPath", "qaBranch", "mainBranch", "syncEnabled")
     return dict(defaultProjectId=settings["defaultProjectId"], staleDays=settings["staleDays"],
-                projects=[{k: p[k] for k in fields} for p in settings["projects"]])
+                projects=[public_project(p) for p in settings["projects"]])
 
 
 def add_project(root, options):
@@ -317,6 +324,38 @@ def add_project(root, options):
             raise ValueError("此 ID 已有保留数据，请选用其他 ID。")
         save_config(root, settings)
     return item
+
+
+def update_project(root, options):
+    """Validate and scan the proposed checkout before committing a change to an existing ID."""
+    key = validate_project_id(options.get("id"))
+    changes = {k: v for k, v in options.items() if k != "id"}
+    if not changes or changes.keys() - {"name", "repoPath", "qaBranch", "mainBranch", "ownerAuthors", "syncEnabled"}:
+        raise ValueError("项目设置字段无效。")
+    root = Path(root)
+    before = load_config(root)
+    settings = normalize_config(before)
+    item = resolve_project(settings, key)
+    if "repoPath" in changes:
+        detected = scanner.detect_project(changes["repoPath"])
+        changes["repoPath"] = detected["repoPath"]
+        if item["repoPath"] != changes["repoPath"]:
+            if any(p["id"] != key for p in matching_projects(settings, changes["repoPath"])):
+                raise ValueError("该仓库或其工作树已配置项目。")
+            for field in ("qaBranch", "mainBranch", "ownerAuthors"):
+                changes.setdefault(field, detected[field])
+    item.update(changes)
+    board = Board(root, settings, project=key)
+    with exclusive(board.sync_lock, wait=False):
+        result = board._scan(fetch=False, include_azure=False) if item["repoPath"] else None
+        with exclusive(root / ".config.lock"):
+            if load_config(root) != before:
+                raise Busy("项目设置已更改，请重新打开编辑窗口。")
+            board.settings = save_config(root, board.settings)
+            board.config = resolve_project(board.settings, key)
+        if result:
+            board._save_scan(*result)
+    return board
 
 
 def remove_project(root, project):
@@ -454,6 +493,22 @@ def merge_sessions(previous, sessions, *, device=None, limit=40):
     # New imports win ties with previous batches. Preserve the supplied order within a batch.
     merged = [*updates.values(), *(row for key, row in existing.items() if key not in updates)]
     return sorted(merged, key=lambda s: timestamp(s["updatedAt"]), reverse=True)[:limit]
+
+
+def merge_scanned_sessions(state, scanned, device):
+    # Running children disappear from the next scan when they finish. Remember only
+    # live IDs from the automatic source so manual imports and other devices survive.
+    live = set(state.get("liveT3Sessions", []))
+    local, other = [], []
+    for row in state["recentSessions"]:
+        if row.get("deviceId") and row["deviceId"] != device["deviceId"]:
+            other.append(row)
+        elif row.get("status") != "进行中" or row.get("sessionId") not in live:
+            local.append({**device, **row})
+    state["liveT3Sessions"] = [r["sessionId"] for r in scanned if r["status"] == "进行中"]
+    local = merge_sessions(local, scanned, device=device, limit=40)
+    state["recentSessions"] = sorted(local + other, key=lambda r: timestamp(r["updatedAt"]),
+                                     reverse=True)[:SHARED_SESSION_LIMIT]
 
 
 def edit_requirement(state, entry, changes, by, force=False, device=None):
@@ -635,14 +690,29 @@ class Board:
         return self.settings["sync"]["enabled"] and self.config["syncEnabled"]
 
     def device(self):
-        if self.sync_enabled and self.settings["sync"]["deviceId"]:
+        if self.settings["sync"]["deviceId"]:
             sync = self.settings["sync"]
             return dict(deviceId=sync["deviceId"], deviceName=sync["deviceName"] or socket.gethostname())
         return {}
 
+    def _scan_device(self):
+        # Give offline scans the same stable identity they will use after login.
+        options = self.settings["sync"]
+        if not options["deviceId"]:
+            with exclusive(self.root / ".config.lock"):
+                if (self.root / "config.json").is_file():
+                    current = load_config(self.root)
+                    if not current["sync"]["deviceId"]:
+                        current = save_config(self.root, current)
+                    options["deviceId"] = current["sync"]["deviceId"]
+                else:
+                    options["deviceId"] = str(uuid.uuid4())
+        return self.device()
+
     def model(self, state=None):
         state = self.read() if state is None else state
         model = dict(view(state), mode="local", sync=public_sync(self.settings, self.config, state))
+        model["repoAvailable"] = bool(self.config["repoPath"] and Path(self.config["repoPath"]).is_dir())
         model["crossDeviceBranches"] = [row for row in model["crossDeviceBranches"]
                                         if row["deviceId"] != model["sync"]["deviceId"]]
         return model
@@ -693,37 +763,52 @@ class Board:
                 state["versionToken"] = str(max(time.time_ns(), int(state["versionToken"]) + 1))
                 write_json(self.path, state)
 
-    def sync(self, *, fetch=True, include_azure=True):
+    def refresh(self, *, fetch=True, include_azure=True):
         if not self.config["repoPath"]:
             return self.model()
         with exclusive(self.sync_lock, wait=False):
-            old = self.read()
-            tracked = set(old["annotations"]["branches"])
-            tracked.update(r["branch"] for r in old["requirements"] if r["branch"])
+            return self._save_scan(*self._scan(fetch, include_azure))
+
+    # The CLI and MCP expose the same local refresh as "sync".
+    sync = refresh
+
+    def _scan(self, fetch, include_azure):
+        old = self.read()
+        tracked = set(old["annotations"]["branches"])
+        tracked.update(r["branch"] for r in old["requirements"] if r["branch"])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sessions = pool.submit(scanner.scan_t3_sessions, self.config["repoPath"])
             facts = scanner.scan(self.config, old["facts"], tracked,
                                  fetch=fetch, include_azure=include_azure)
-            # Do not hold the writer lock over Git/Azure, or overwrite user edits
-            # made while the scan was running.
-            with exclusive(self.state_lock):
-                state = self.read()
-                notes = state["annotations"]["branches"]
-                previous = {b["key"] for b in all_branches(state["facts"])}
-                current = {b["key"] for b in all_branches(facts)}
-                for branch in all_branches(facts):
-                    key = branch["key"]
-                    bare = scanner.local_name(key)
-                    aliases = set(branch["refs"]) | {"origin/" + bare, bare}
-                    for alias in sorted(aliases - current):
-                        if alias in notes and key not in notes:
-                            notes[key] = notes.pop(alias)
-                    if key in notes:
-                        notes[key]["mergedIntoQa"] = False
-                merged = facts.get("mergedBranches", previous)
-                for key in (notes.keys() & (previous | set(merged))) - current:
-                    notes[key]["mergedIntoQa"] = key in merged
-                retain_release_notes(state["facts"], facts, state["annotations"]["prodItems"])
-                state["facts"] = facts
-                return self._save(state)
+            scanned = sessions.result()
+        return facts, scanned
+
+    def _save_scan(self, facts, scanned):
+        device = self._scan_device() if scanned else self.device()
+        # Do not hold the writer lock over Git/Azure, or overwrite user edits
+        # made while the scan was running.
+        with exclusive(self.state_lock):
+            state = self.read()
+            notes = state["annotations"]["branches"]
+            previous = {b["key"] for b in all_branches(state["facts"])}
+            current = {b["key"] for b in all_branches(facts)}
+            for branch in all_branches(facts):
+                key = branch["key"]
+                bare = scanner.local_name(key)
+                aliases = set(branch["refs"]) | {"origin/" + bare, bare}
+                for alias in sorted(aliases - current):
+                    if alias in notes and key not in notes:
+                        notes[key] = notes.pop(alias)
+                if key in notes:
+                    notes[key]["mergedIntoQa"] = False
+            merged = facts.get("mergedBranches", previous)
+            for key in (notes.keys() & (previous | set(merged))) - current:
+                notes[key]["mergedIntoQa"] = key in merged
+            retain_release_notes(state["facts"], facts, state["annotations"]["prodItems"])
+            state["facts"] = facts
+            if scanned or (device and state.get("liveT3Sessions")):
+                merge_scanned_sessions(state, scanned, device)
+            return self._save(state)
 
     def sync_sessions(self, sessions, *, device_name=None, environment_id=None):
         with exclusive(self.state_lock):
@@ -733,7 +818,7 @@ class Board:
                 device["deviceName"] = safe(device_name)
             if environment_id:
                 device["environmentId"] = safe(environment_id)
-            limit = 80 if self.sync_enabled or state.get("deviceSnapshots") else 40
+            limit = SHARED_SESSION_LIMIT if self.sync_enabled or state.get("deviceSnapshots") else 40
             state["recentSessions"] = merge_sessions(state["recentSessions"], sessions, device=device, limit=limit)
             return self._save(state)
 
@@ -796,16 +881,6 @@ def find_requirement(state, req_id):
         if entry["id"] == req_id:
             return entry
     raise ValueError("找不到这条需求，请刷新清单。")
-
-
-def safe(value):
-    """Plain one-line text for chat and Markdown. Do not export credentials or embeds."""
-    text = " ".join(str(value or "").split())
-    if re.search(r"(?i)(?:rbdev_[A-Za-z0-9_-]{43}|rb-sync://\S+|bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
-                 r"|(?:sk|gh[pousr]|github[_]pat)[_-][\w-]{12,}|(?:AK|AS)IA[A-Z0-9]{12,}"
-                 r"|://[^\s/]+:[^\s/]+@|BEGIN .*PRIVATE\s+KEY)", text):
-        return "（已隐藏敏感内容）"
-    return text.replace("<", "＜").replace(">", "＞").replace("![", "！[").replace("[[", "［［")
 
 
 def render_weekly_report(model, days=7):

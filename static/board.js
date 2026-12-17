@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const glyph = {
+  edit:"m15 5 4 4M4 20l4-1 12-12a2.8 2.8 0 0 0-4-4L4 15z",
   external:"M14 4h6v6m0-6L10 14m0-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
   cloud:"M6 18a5 5 0 0 1-.6-9.96A7 7 0 0 1 19 10a4 4 0 0 1-1 8Z",
   layers:"m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
@@ -56,6 +57,7 @@ let reqFilter="open", reqWrites=Promise.resolve();
 const nav=[...document.querySelectorAll("nav button")];
 const drafts=new Map();
 let catalog, model, page="overview", selected=null, saving=0, polling=false, switching=false;
+let showAllSessions=false, sessionsOpen=null;
 const refreshing=new Set();
 const activeProject=()=>catalog?.projects.find(p=>p.id===model?.projectId);
 let cloud=false, cloudUsername="", setupRequired=false, cloudStatus={};
@@ -338,6 +340,8 @@ async function switchProject(id,projects=catalog) {
     if (next.projectId!==target) throw new Error("项目数据不匹配，请重新选择。");
     catalog=projects;
     model=next;
+    showAllSessions=false;
+    sessionsOpen=null;
     cloud=next.mode==="cloud" || cloud;
     if (target) localStorage.selectedProjectId=target;
     else localStorage.removeItem("selectedProjectId");
@@ -346,7 +350,7 @@ async function switchProject(id,projects=catalog) {
     $("toast").hidden=true;
     if (!target) return;
     navigate(page);
-    if (!snapshotsOnly() && !model.syncedAt) refresh(hasAzure());
+    if (!snapshotsOnly() && (!model.syncedAt || model.repoAvailable)) refresh(!model.syncedAt && hasAzure());
   } finally {
     if (model) $("projectSelect").value=model.projectId;
     panels.forEach(el=>el.inert=false);
@@ -372,7 +376,8 @@ function renderSidebar() {
   const count=model.prodItems.length;
   const snapshots=snapshotsOnly();
   $("environments").hidden=$("refresh").hidden=$("auto").closest("label").hidden=snapshots;
-  $("unbound").hidden=cloud || !snapshots;
+  $("unbound").hidden=cloud || model.mode!=="local" || !snapshots;
+  $("editProject").hidden=cloud || snapshots;
   $("branchLabel").textContent=snapshots?"设备分支":pages.mine;
   if (snapshots) {
     $("environments").replaceChildren();
@@ -473,6 +478,12 @@ function reqOverview() {
       <strong>${reqCount(key)}</strong>${icon("right")}</button>`).join("")}</div>`;
 }
 
+const recentOpen=()=>sessionsOpen??(snapshotsOnly() || model.recentSessions?.some(s=>s.deviceName||s.status));
+function sessionHeading() {
+  return `<button id="sessionHeading" aria-expanded="${!!recentOpen()}">${icon("clock")}近期会话
+    <small>${model.recentSessions.length}</small>${icon("right")}</button>`;
+}
+
 function reminders() {
   const {runningPreviews=[],staleRequirements=[]}=model.reminders||{};
   const notices=[];
@@ -483,6 +494,7 @@ function reminders() {
     const days=model.staleDays??catalog.staleDays;
     notices.push(`<button data-go="requirements">${icon("clock")}${staleRequirements.length} 项需求超过 ${days} 天未更新${icon("right")}</button>`);
   }
+  if (model.recentSessions?.length && !recentOpen()) notices.push(sessionHeading());
   return notices.length?`<div class="reminders">${notices.join("")}</div>`:"";
 }
 
@@ -552,12 +564,32 @@ function snapshotList(query) {
   return deviceSection("snapshots",snapshotsOnly()?"各设备分支快照":"其他电脑上的本地分支","branch",rows);
 }
 
+function sessionRow(s) {
+  const title=e(s.sessionTitle||"未命名会话");
+  const status=s.status||"待继续";
+  const color=status==="进行中"?"running":status==="出错"?"failed":status==="待继续"?"waiting":"";
+  const date=new Date(s.updatedAt);
+  const today=date.toDateString()===new Date().toDateString();
+  const stamp=Number.isNaN(date.getTime())?"":new Intl.DateTimeFormat("zh-CN",today?
+    {hour:"2-digit",minute:"2-digit",hour12:false}:{month:"2-digit",day:"2-digit"}).format(date);
+  return `<div class="sessionRow">
+    <span class="title" title="${title}">${title}</span>
+    <span class="sessionStatus ${color}" title="${e(status)}">${e(status)}</span>
+    ${s.branch?`<span class="sessionBranch" title="${e(s.branch)}">${icon("branch")}<span>${e(s.branch)}</span></span>`:""}
+    ${devicePill(s)}
+    <span class="sessionAgent" title="${e(s.agent)}">${e(s.agent)}</span>
+    <time datetime="${e(s.updatedAt)}" title="${e(date.toLocaleString())}">${e(stamp)}</time>
+  </div>`;
+}
+
 function recentList() {
   const sessions=model.recentSessions||[];
-  if (!snapshotsOnly() && !sessions.some(s=>s.deviceName)) return "";
-  return deviceSection("recent","近期会话","clock",sessions.map(s=>`<div class="deviceRow">
-    <span class="title">${e(s.sessionTitle||"未命名会话")}</span>${devicePill(s)}
-    <span>${e(s.agent)}</span><time>${e(shortTime(s.updatedAt))}</time></div>`));
+  if (!sessions.length || !recentOpen()) return "";
+  const rows=showAllSessions?sessions:sessions.slice(0,10);
+  const toggle=sessions.length>10?`<button id="toggleSessions" aria-expanded="${showAllSessions}"
+    aria-controls="sessionRows">${showAllSessions?"收起":`展开全部 ${sessions.length} 条`}${icon("right")}</button>`:"";
+  return `<section id="recent"><div class="sectionHead"><h2>${sessionHeading()}</h2>
+    ${toggle}</div><div id="sessionRows">${rows.map(sessionRow).join("")}</div></section>`;
 }
 
 function renderList() {
@@ -565,7 +597,7 @@ function renderList() {
   const query=$("search").value.trim().toLowerCase();
   const matches=b=>[b.latestSubject,b.summary,b.note,b.key,b.author,b.sha,...b.refs]
     .join(" ").toLowerCase().includes(query);
-  let html=page==="overview"?reqOverview()+reminders():"";
+  let html=page==="overview"?reqOverview()+reminders()+recentList():"";
   if (snapshotsOnly() && page==="overview") {
     const items=requirements().filter(unfinished).sort((a,b)=>(b.updatedAt||"").localeCompare(a.updatedAt||""));
     html+=section("进行中的需求","tasks",items,items.slice(0,5).map(reqRow).join(""),"requirements");
@@ -602,7 +634,7 @@ function renderList() {
     const rows=model.teamUnmergedBranches.filter(matches);
     if (rows.length) html=section("同事正在开发的功能","users",rows,rows.map(branchRow).join(""));
   }
-  if (page==="overview") html+=snapshotList("")+recentList();
+  if (page==="overview") html+=snapshotList("");
   $("content").innerHTML=html||empty(query?"没有找到符合条件的功能":"暂无待处理内容");
 }
 
@@ -926,6 +958,13 @@ async function copy(text,label) {
 $("content").addEventListener("click",event=>{
   const button=event.target.closest("button");
   if (!button) return;
+  if (button.id==="toggleSessions" || button.id==="sessionHeading") {
+    if (button.id==="sessionHeading") sessionsOpen=!recentOpen();
+    else showAllSessions=!showAllSessions;
+    renderList();
+    $(button.id)?.focus({preventScroll:true});
+    return;
+  }
   if (button.dataset.go) return navigate(button.dataset.go);
   if (button.dataset.stage) {
     if (page==="overview") return navigate("requirements",button.dataset.stage);
@@ -1491,12 +1530,21 @@ $("remoteProjects").onclick=event=>{
 };
 
 const projectDialog=$("projectDialog"), projectForm=$("projectForm");
+let projectBeingEdited=null;
 $("projectSelect").onchange=event=>switchProject(event.target.value).catch(report);
-function openProject() {
+function openProject(project=null) {
   if (projectDialog.open) return;
+  projectBeingEdited=project;
   projectForm.reset();
-  $("projectHeading").textContent=$("saveProject").textContent=cloud?"新建项目":"添加项目";
+  $("projectHeading").textContent=project?(project.repoPath?"编辑项目":"绑定本机文件夹"):cloud?"新建项目":"添加项目";
+  $("saveProject").textContent=project?"保存并刷新":$("projectHeading").textContent;
   for (const field of projectForm.querySelectorAll("[data-local] input")) field.disabled=cloud;
+  if (project) {
+    const fields=projectForm.elements;
+    for (const key of ["name","repoPath","qaBranch","mainBranch"]) fields[key].value=project[key];
+    fields.ownerAuthors.value=project.ownerAuthors.join(", ");
+    fields.syncEnabled.checked=model.sync.projectSyncEnabled;
+  }
   $("projectAlias").hidden=true;
   $("projectError").hidden=true;
   const current=activeProject();
@@ -1504,29 +1552,52 @@ function openProject() {
   $("deleteProject").title=current?"移除「"+current.name+"」":"";
   projectDialog.showModal();
   if (cloud) projectForm.elements.name.focus();
+  else $("repoPath").focus();
+}
+
+async function editProject(patch) {
+  await api("projects/update",patch);
+  const projects=await api("projects");
+  await switchProject(model.projectId,projects);
+  if (model.projectId===patch.id) accept(await projectApi("state",null,patch.id));
 }
 
 async function pickProject(event) {
   if (cloud) return;
-  if (!desktop?.pickDirectory) return openProject();
   const button=event.currentTarget;
+  const binding=button===$("bindProject")?activeProject():null;
+  if (!desktop?.pickDirectory) return openProject(binding);
   button.disabled=true;
   try {
     const selection=await desktop.pickDirectory();
     const directory=typeof selection==="string"?selection:selection?.filePaths?.[0];
     if (!directory || selection.canceled) return;
+    if (binding) {
+      if (binding.id!==model.projectId) return;
+      try {
+        await editProject({id:binding.id,repoPath:directory});
+        toast("已绑定本机文件夹并刷新");
+      } catch (error) {
+        openProject(binding);
+        $("repoPath").value=directory;
+        $("projectError").textContent=error.message;
+        $("projectError").hidden=false;
+      }
+      return;
+    }
     if (button===$("firstProject")) openProject();
     if (!projectDialog.open) return;
     $("repoPath").value=directory;
     await manageProject("detect");
   } catch {
-    openProject();
+    openProject(binding);
     $("projectError").textContent="无法打开文件夹选择器，请粘贴本地仓库路径。";
     $("projectError").hidden=false;
   } finally { button.disabled=false }
 }
-$("addProject").onclick=$("firstCloudProject").onclick=openProject;
-$("firstProject").onclick=$("browseProject").onclick=pickProject;
+$("addProject").onclick=$("firstCloudProject").onclick=()=>openProject();
+$("editProject").onclick=()=>openProject(activeProject());
+$("firstProject").onclick=$("browseProject").onclick=$("bindProject").onclick=pickProject;
 $("cancelProject").onclick=$("closeProject").onclick=()=>projectDialog.close();
 projectDialog.oncancel=event=>{if ($("saveProject").disabled) event.preventDefault()};
 
@@ -1543,7 +1614,8 @@ async function manageProject(action) {
   try {
     if (action==="detect") {
       const result=await api("projects/detect",{repoPath});
-      for (const key of ["repoPath","name","qaBranch","mainBranch"]) fields[key].value=result[key];
+      for (const key of ["repoPath","qaBranch","mainBranch"]) fields[key].value=result[key];
+      if (!projectBeingEdited) fields.name.value=result.name;
       fields.ownerAuthors.value=result.ownerAuthors.join(", ");
       $("projectAlias").hidden=true;
       fields.id.value="";
@@ -1553,13 +1625,26 @@ async function manageProject(action) {
     if (cloud) {
       const created=await api("projects",{name:values.name.trim()});
       id=created.project.id;
-    } else if (action==="add") {
-      const added=await api("projects/add",{
-        ...(values.id?{id:values.id}:{}),
+    } else if (action==="add" || action==="edit") {
+      const options={
         syncEnabled:fields.syncEnabled.checked,
         repoPath,name:values.name.trim(),qaBranch:values.qaBranch.trim(),mainBranch:values.mainBranch.trim(),
         ownerAuthors:values.ownerAuthors.split(/[,，]/).map(name=>name.trim()).filter(Boolean)
-      });
+      };
+      if (action==="edit") {
+        // A pasted path can be saved directly. Let Git fill any untouched defaults on first binding.
+        if (!projectBeingEdited.repoPath) {
+          for (const key of ["qaBranch","mainBranch"]) {
+            if (options[key]===projectBeingEdited[key]) delete options[key];
+          }
+          if (!options.ownerAuthors.length) delete options.ownerAuthors;
+        }
+        await editProject({id:projectBeingEdited.id,...options});
+        projectDialog.close();
+        toast("项目设置已保存并刷新");
+        return;
+      }
+      const added=await api("projects/add",{...(values.id?{id:values.id}:{}),...options});
       id=added.id;
     } else {
       await projectApi("projects/delete",{});
@@ -1580,7 +1665,7 @@ async function manageProject(action) {
 }
 $("detectProject").onclick=()=>manageProject("detect");
 $("deleteProject").onclick=()=>manageProject("delete");
-projectForm.onsubmit=event=>{event.preventDefault();manageProject("add")};
+projectForm.onsubmit=event=>{event.preventDefault();manageProject(projectBeingEdited?"edit":"add")};
 
 const form=$("reqForm");
 function showRequester() {

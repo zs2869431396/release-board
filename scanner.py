@@ -1,13 +1,18 @@
-"""Local Git history and read-only Azure VM metadata. No shell interpolation."""
+"""Local Git history, T3 session metadata and read-only Azure VM metadata."""
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import lru_cache
+from itertools import batched
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def now():
@@ -70,6 +75,229 @@ def repository(repo_path):
     except (ScanError, ValueError) as exc:
         raise ValueError("路径不在有效的 Git 工作区内。") from exc
     return Path(root).resolve(), Path(common).resolve()
+
+
+def safe(value):
+    """Plain one-line text for chat and Markdown. Do not export credentials or embeds."""
+    text = " ".join(str(value or "").split())
+    if re.search(r"(?i)(?:rbdev_[A-Za-z0-9_-]{43}|rb-sync://\S+|bearer\s+\S+|(?:password|token|secret|api[-_ ]?key|sig|密码|密钥)['\"]?\s*[:=：]\s*\S+"
+                 r"|(?:sk|gh[pousr]|github[_]pat)[_-][\w-]{12,}|(?:AK|AS)IA[A-Z0-9]{12,}"
+                 r"|://[^\s/]+:[^\s/]+@|BEGIN .*PRIVATE\s+KEY)", text):
+        return "（已隐藏敏感内容）"
+    return text.replace("<", "＜").replace(">", "＞").replace("![", "！[").replace("[[", "［［")
+
+
+def safe_session_text(value):
+    """Keep Git branch slashes and public links, but redact local paths and credentials."""
+    text = safe(value)
+    if re.search(r"(?i)(?:[a-z]:(?:\\|/(?!/))|\\|file:/{1,3}|://[^\s/]+@|"
+                 r"(?:^|[\s\"'=(\[：:`])(?:~|\.{1,2})?/(?!/)|(?:^|\s)//\S|"
+                 r"(?:authorization|access[_-]?key|passwd|pwd|credential|signature)['\"]?\s*[:=：]\s*\S+|"
+                 r"[\x00-\x1f\ud800-\udfff])", text):
+        return "（已隐藏敏感内容）"
+    return text
+
+
+def _origin(url):
+    # Compare only repository endpoints. Never store or log the URL or its userinfo.
+    url = url.strip()
+    if "://" not in url:
+        scp = re.fullmatch(r"(?:[^/]+@)?([^/:\s]+):(.+)", url)
+        if not scp or len(scp[1]) == 1:
+            return None
+        url = f"ssh://{scp[1]}/{scp[2]}"
+    parsed = urlsplit(url)
+    if not parsed.hostname or parsed.scheme not in ("git", "ssh", "https", "http"):
+        return None
+    path = parsed.path.strip("/").lower().removesuffix(".git")
+    if not path:
+        return None
+    port = parsed.port
+    default = {"ssh": 22, "https": 443, "http": 80, "git": 9418}[parsed.scheme]
+    return parsed.hostname.lower(), None if port == default else port, path
+
+
+@lru_cache(maxsize=256)
+def _common_directory(path, marker_stamp):
+    # Invalidate when a checkout is replaced or a linked worktree is repointed.
+    config = {"repoPath": str(path)}
+    try:
+        common = git(config, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=2)
+    except ScanError:
+        common = ""
+    if not Path(common).is_absolute():
+        common = git(config, "rev-parse", "--git-common-dir", timeout=2)
+    return (path / common).resolve()
+
+
+@lru_cache(maxsize=256)
+def _checkout_origin(path, common, config_stamp):
+    try:
+        return _origin(git({"repoPath": str(path)}, "config", "--get", "remote.origin.url", timeout=2))
+    except (ScanError, ValueError):
+        return None
+
+
+def _git_identity(path):
+    try:
+        # Locate the closest checkout even if T3 was opened at a subdirectory.
+        for folder in (path, *path.parents):
+            marker = folder / ".git"
+            if marker.exists():
+                meta = marker.stat()
+                stamp = (meta.st_ino, meta.st_mtime_ns if marker.is_file() else None)
+                common = _common_directory(folder, stamp)
+                config = (common / "config").stat()
+                return common, _checkout_origin(folder, common, (config.st_ino, config.st_mtime_ns))
+    except (ScanError, OSError, ValueError, RuntimeError):
+        pass
+    return None, None
+
+
+def _matching_t3_projects(db, repo):
+    roots = defaultdict(list)
+    for key, root in db.execute("SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"):
+        try:
+            if isinstance(root, str) and root.strip() and Path(root).is_dir():
+                roots[Path(root).resolve()].append(key)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    # Path equality on Windows is case insensitive. Exact-only lookups need no Git process.
+    matches = roots.pop(repo, [])
+    if roots:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            identity = pool.map(_git_identity, [repo, *roots])
+            common, origin = next(identity)
+            for keys, (other, remote) in zip(roots.values(), identity):
+                if (common and common == other) or (origin and origin == remote):
+                    matches.extend(keys)
+    return matches
+
+
+def _t3_agent(provider, selection):
+    selection = selection if isinstance(selection, dict) else {}
+    for value in (provider, selection.get("instanceId"), selection.get("model")):
+        if not isinstance(value, str):
+            continue
+        name = value.strip().lower()
+        for label in ("Antigravity", "Codex", "Claude", "Cursor", "OpenCode", "Pi"):
+            if name.startswith(label.lower()):
+                return label
+        if "codex" in name:
+            return "Codex"
+    return "T3 Code"
+
+
+def _t3_child(key, lineage):
+    if key.startswith("thread:delegated-task:"):
+        return True
+    if isinstance(lineage, dict):
+        if any(lineage.get(k) for k in ("parentThreadId", "parentRunId", "parentId", "delegatedTaskId")):
+            return True
+        lineage = lineage.get("kind") or lineage.get("type")
+    return isinstance(lineage, str) and lineage.lower().startswith(("child", "delegat", "subagent"))
+
+
+def _t3_timestamp(value):
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000 if value > 1e11 else value, timezone.utc)
+    when = datetime.fromisoformat(value)
+    return when.astimezone(timezone.utc) if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _thread_batches(db, table, projects, fields, limit):
+    # Sort only IDs and times. Reading the JSON and looking up the latest run for
+    # the entire thread history is expensive even when only 25 rows are visible.
+    where = f"t.deleted_at IS NULL AND t.project_id IN ({','.join('?' for _ in projects)})"
+    if "updated_at" not in fields:
+        yield where, projects
+        return
+    ids = db.execute(f"""SELECT t.thread_id FROM {table} t WHERE {where}
+                         ORDER BY julianday(t.updated_at) DESC, t.updated_at DESC, t.thread_id""", projects)
+    for batch in batched(ids, min(100, max(limit, 25))):
+        yield f"{where} AND t.thread_id IN ({','.join('?' for _ in batch)})", [*projects, *(row[0] for row in batch)]
+
+
+def _t3_threads(db, projects, limit):
+    # Older clients have only projection_threads and no payload or runs projection.
+    def columns(table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+    table = "orchestration_v2_projection_threads"
+    fields = columns(table)
+    if not fields:
+        table = "projection_threads"
+        fields = columns(table)
+    names = ("title", "branch", "default_provider", "archived_at", "updated_at", "payload_json")
+    projection = ", ".join(f"t.{name}" if name in fields else "NULL" for name in names)
+    runs = "orchestration_v2_projection_runs"
+    status = "NULL"
+    if {"thread_id", "ordinal", "status"} <= columns(runs):
+        status = f"(SELECT status FROM {runs} r WHERE r.thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1)"
+    query = f"SELECT t.thread_id, {projection}, {status} FROM {table} t WHERE "
+    result = []
+    for condition, params in _thread_batches(db, table, projects, fields, limit):
+        result.extend(_t3_metadata(db.execute(query + condition, params)))
+        if len(result) >= limit:
+            break
+    return sorted(result, key=lambda row: row["updatedAt"], reverse=True)[:limit]
+
+
+def _t3_metadata(rows):
+    for key, title, branch, provider, archived, updated, raw, run in rows:
+        if not isinstance(key, str) or not key or len(key) > 1024 or safe_session_text(key) != key:
+            continue
+        try:
+            data = json.loads(raw) if raw else {}
+        except (ValueError, TypeError, RecursionError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if _t3_child(key, data.get("lineage")) and run not in ("starting", "running"):
+            continue
+        if run in ("running", "starting", "in_progress"):
+            status = "进行中"
+        elif run == "failed":
+            status = "出错"
+        elif archived or data.get("archivedAt"):
+            status = "已归档"
+        elif data.get("settledAt"):
+            status = "已完结"
+        else:
+            status = "待继续"
+        try:
+            when = _t3_timestamp(updated or data.get("updatedAt"))
+        except (ValueError, TypeError, OverflowError, OSError):
+            continue
+        title = title or data.get("title")
+        branch = branch or data.get("branch")
+        label = safe_session_text(title)[:200] if isinstance(title, str) else ""
+        yield dict(sessionId=key, sessionTitle=label or "未命名会话",
+                   agent=_t3_agent(provider or data.get("defaultProvider"), data.get("modelSelection")),
+                   branch=safe_session_text(branch)[:512] if isinstance(branch, str) else "",
+                   status=status, updatedAt=when.isoformat())
+
+
+def scan_t3_sessions(repo_path, *, limit=25, userdata_dir=None):
+    """Read optional local T3 projections. Never open a database for writing or read message tables."""
+    if not repo_path or not str(repo_path).strip() or limit <= 0:
+        return []
+    try:
+        repo = Path(repo_path).resolve()
+        directory = userdata_dir or os.environ.get("T3_USERDATA_DIR") or Path.home() / ".t3" / "userdata"
+        db_path = Path(directory) / "statev2.sqlite"
+        if not repo.is_dir() or not db_path.is_file():
+            return []
+        uri = db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as db:
+            db.execute("PRAGMA query_only = ON")
+            db.execute("PRAGMA busy_timeout = 25")
+            projects = _matching_t3_projects(db, repo)
+            if not projects:
+                return []
+            return _t3_threads(db, projects, limit)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError):
+        return []
 
 
 def project_id(name):

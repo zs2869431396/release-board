@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import scanner
 from state_store import (Board, Busy, LISTS, MILESTONES, PRIORITY, REQ_FIELDS, REQ_STATUS, SESSION_FIELDS,
-                         STATUS, SYNC_DEFAULTS, branch_key, default_entry, empty_state, exclusive,
+                         SHARED_SESSION_LIMIT, STATUS, SYNC_DEFAULTS, branch_key, default_entry, empty_state, exclusive,
                          default_server_url, init_requirements, load_config, normalize_server_url, normalize_sync, public_sync,
                          resolve_project, safe, save_config, validate_project_id)
 
@@ -70,7 +70,7 @@ def _sessions(rows, device):
         if device and (not item.get("deviceId") or item["deviceId"] == device["deviceId"]):
             item = {**device, **item, "deviceId": device["deviceId"],
                     "deviceName": item.get("deviceName") or device["deviceName"]}
-        result.append(item)
+        result.append({k: scanner.safe_session_text(v) if isinstance(v, str) else v for k, v in item.items()})
     return result
 
 
@@ -107,6 +107,15 @@ def scrub_project_payload(state, project=None, sync=None, *, device_id=None, dev
     if device_id and project.get("repoPath", True) and "facts" in state:
         if state["facts"] or device_id not in snapshots:
             snapshots[device_id] = _snapshot(state["facts"], device_id, device["deviceName"])
+    # Mark only IDs already present in the portable list. This lets a later scan
+    # retire live tasks without treating manually entered statuses as disposable.
+    for row in payload["recentSessions"]:
+        key, sid = row.get("deviceId"), row.get("sessionId")
+        if not sid or key not in snapshots or row.get("status") != "进行中":
+            continue
+        source = state if key == device_id and "facts" in state else state.get("deviceSnapshots", {}).get(key, {})
+        if sid in source.get("liveT3Sessions", []):
+            snapshots[key].setdefault("liveT3Sessions", []).append(sid)
     payload["deviceSnapshots"] = snapshots
     return scrub(payload, sync.get("token", ""))
 
@@ -146,7 +155,7 @@ def _merge_sessions(rows, history=False):
         return _time(when or row.get("updatedAt") or row.get("linkedAt")), _stable(row)
 
     result.sort(key=order, reverse=not history)
-    return result if history else result[:80]
+    return result if history else result[:SHARED_SESSION_LIMIT]
 
 
 def _locks(row):
@@ -179,6 +188,18 @@ def _merge_fields(rows, fields):
 
 def normalized_branch(key):
     return scanner.local_name(key.removeprefix("refs/heads/").removeprefix("refs/remotes/"))
+
+
+def _current_sessions(state, snapshots):
+    for row in state.get("recentSessions", []):
+        device = row.get("deviceId")
+        source = state.get("deviceSnapshots", {}).get(device)
+        # A finished delegated run has no replacement row. A newer scan from the
+        # same machine supersedes the old activity even if the thread time did not change.
+        if (source and row.get("sessionId") in source.get("liveT3Sessions", [])
+                and source["syncedAt"] != snapshots.get(device, {}).get("syncedAt")):
+            continue
+        yield row
 
 
 def merge_project_state(local_state, remote_state):
@@ -223,8 +244,8 @@ def merge_project_state(local_state, remote_state):
         entry = _merge_fields(rows, ENTRY_FIELDS)
         entry["lockedFields"] = entry["userLockedFields"]
         result["entries"][key] = entry
-    result["recentSessions"] = _merge_sessions(r for s in states for r in s.get("recentSessions", []))
     result["deviceSnapshots"] = {k: _newest(rows, "syncedAt") for k, rows in sorted(snapshots.items())}
+    result["recentSessions"] = _merge_sessions(r for s in states for r in _current_sessions(s, result["deviceSnapshots"]))
     return result
 
 
@@ -518,8 +539,9 @@ def sync_project(board, *, timeout=None):
             # Only this device can publish its scan. Other devices' snapshots are read-only caches.
             device_id = options["deviceId"]
             payload["deviceId"] = scrub(device_id, options["token"])
-            payload["deviceSnapshots"] = (select(payload["deviceSnapshots"], (payload["deviceId"],))
-                                          if local.config["repoPath"] else {})
+            own = select(payload["deviceSnapshots"], (payload["deviceId"],)) if local.config["repoPath"] else {}
+            payload["recentSessions"] = list(_current_sessions(payload, own))
+            payload["deviceSnapshots"] = own
             response = SyncClient(options, timeout=timeout).sync_project(local.id, payload)
             if not response["ok"]:
                 if response.get("status") == 401 and not expire_session(board.root, options):
@@ -531,7 +553,7 @@ def sync_project(board, *, timeout=None):
             # Re-read after HTTP. Local saves, scans and opt-outs are never blocked by the network.
             with exclusive(board.root / ".config.lock"):
                 current = load_config(board.root) if (board.root / "config.json").is_file() else settings
-                if current.get("sync") != options or not resolve_project(current, board.id)["syncEnabled"]:
+                if current.get("sync") != options or resolve_project(current, board.id) != local.config:
                     return dict(ok=False, error="同步配置已更改，已跳过合并。")
                 with exclusive(local.state_lock):
                     state = local.read()

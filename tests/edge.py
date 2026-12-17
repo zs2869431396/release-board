@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 
 def edge_executable():
@@ -134,7 +135,8 @@ def edge(profile):
                 page.call("Emulation.setDeviceMetricsOverride", width=1140, height=840, deviceScaleFactor=1,
                           mobile=False)
                 page.call("Emulation.setFocusEmulationEnabled", enabled=True)
-                yield page
+                with patch.dict(os.environ, T3_USERDATA_DIR=str(profile.parent / "t3")):
+                    yield page
             finally:
                 try:
                     page.call("Browser.close")

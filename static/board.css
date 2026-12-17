@@ -77,7 +77,17 @@ svg {width:16px;height:16px;flex:none;vertical-align:middle;fill:none;stroke:cur
 .cloudBadge,.devicePill {display:inline-flex;align-items:center;gap:5px;padding:2px 7px;background:var(--soft);
   color:var(--body);font-weight:400;font-size:11.5px;line-height:18px;border-radius:6px}
 .cloudBadge svg {width:14px;color:var(--blue);stroke-width:1.7}
-#unbound {font-size:11px;color:var(--muted)}
+.pageTitle,#unbound {display:flex;align-items:center;gap:8px}
+#editProject {width:27px;height:27px;color:var(--faint)}
+#editProject:hover {background:var(--soft);color:var(--blue)}
+#editProject svg {width:15px}
+header:has(#unbound:not([hidden])) {padding-block:10px}
+#unbound {flex-wrap:wrap;gap:5px;margin-top:3px;color:var(--muted)}
+#unbound small {font-size:12px}
+#bindProject {color:var(--blue);background:var(--selected);font-size:12px;font-weight:550;
+  padding:4px 9px;border-radius:6px;gap:5px}
+#bindProject svg {width:14px;height:14px}
+#bindProject:hover {box-shadow:inset 0 0 0 1px var(--blue)}
 #branchLabel {font-weight:inherit}
 .projectBar,.pathRow,.executionHead {display:flex;align-items:center;gap:8px}
 .projectBar {gap:6px;position:relative}
@@ -483,6 +493,40 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
 .devicePill {display:inline-block;color:var(--blue);background:color-mix(in srgb,var(--blue) 9%,transparent);
   padding:1px 7px;border-radius:5px}
 .deviceRow time {width:auto}
+#recent {container-type:inline-size}
+#recent #sessionHeading {font:inherit;color:inherit;gap:8px;padding:0}
+#sessionHeading svg:first-child,#toggleSessions {color:var(--blue)}
+#sessionHeading svg:last-child {width:13px;color:var(--muted)}
+#sessionHeading[aria-expanded=true] svg:last-child {transform:rotate(90deg)}
+#sessionHeading small {font-size:11.5px}
+#sessionHeading:not([aria-expanded=true]) {margin-left:auto}
+#toggleSessions svg {transform:rotate(90deg)}
+#toggleSessions[aria-expanded=true] svg {transform:rotate(-90deg)}
+.sessionRow {display:grid;align-items:center;gap:12px;min-height:38px;padding:6px 4px;
+  grid-template-areas:"title status branch device agent time";
+  grid-template-columns:minmax(0,1fr) 58px 19% 14% 12% 46px;
+  color:var(--muted);font-size:12px;border-bottom:1px solid var(--line)}
+.sessionRow:hover {background:var(--hover)}
+.sessionRow .title {grid-area:title;font-size:13px;font-weight:500;color:var(--ink)}
+.sessionRow span {min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sessionRow .devicePill {grid-area:device;justify-self:start}
+.sessionAgent {grid-area:agent;color:var(--body)}
+.sessionRow time {grid-area:time;width:auto}
+.sessionStatus {grid-area:status;justify-self:start;padding:1px 8px;border-radius:12px;
+  font-size:11.5px;line-height:19px;background:var(--soft)}
+.sessionStatus.running {color:var(--green);background:color-mix(in srgb,var(--green) 11%,transparent)}
+.sessionStatus.failed {color:var(--red);background:color-mix(in srgb,var(--red) 10%,transparent)}
+.sessionStatus.waiting {color:var(--body);background:transparent;box-shadow:inset 0 0 0 1px var(--border)}
+.sessionBranch {grid-area:branch;display:inline-flex;align-items:center;justify-self:start;gap:4px;
+  background:var(--soft);color:var(--body);border-radius:5px;padding:2px 6px;font:11.5px/17px Consolas,monospace}
+.sessionBranch svg {width:13px;height:13px;color:var(--muted)}
+@container (max-width:690px) {
+  .sessionRow {grid-template-areas:"title title title status" "branch device agent time";
+    grid-template-columns:minmax(0,1fr) 23% 21% 53px;gap:5px 8px;padding:8px 0}
+  .sessionStatus {justify-self:end;padding-inline:7px}
+  .sessionRow time,.sessionAgent {font-size:11.5px}
+  .sessionBranch,.sessionRow .devicePill {padding-inline:5px}
+}
 #syncDialog {width:min(550px,94vw)}
 #syncForm {gap:15px}
 #syncForm h3,#syncForm summary {font-size:13px;font-weight:600;color:var(--body)}
@@ -593,6 +637,8 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   .projectBar::after {top:17px;right:66px}
   .main {overflow:auto}
   header {padding:12px 16px;gap:8px}
+  #bindProject,#toggleSessions {min-height:36px}
+  #editProject {width:36px;height:36px}
   #tools {gap:8px;flex:1 0 100%}
   #tools :is(button,label),nav button,.foot button,.sectionHead,dialog button,#detail button,
   .reqOverview button,.reqFilters button,#close,#reqForm .seg label,#syncForm summary,.timer,.checkLabel {min-height:44px}

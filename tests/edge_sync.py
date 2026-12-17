@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 import secrets
+import sqlite3
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,7 +20,8 @@ from state_store import ROOT, Board, load_config, write_json
 from sync_engine import login, sync_project
 from tests.edge import edge
 from tests.test_cloud_sync import Portal
-from tests.test_release_board import facts
+from tests.test_release_board import facts, t3_database
+from tests.test_v2 import git, make_repo
 
 
 @contextmanager
@@ -132,12 +135,15 @@ def controls(page, screenshots):
         js("""(async()=>{await document.fonts.ready;await Promise.all(document.getAnimations()
            .filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})))})()""")
         overflow = js("""['html','body','.sidebar','main','header','#tools','#content','#drawer','#onboarding','#welcomeLocal',
-          '#detail','#syncDialog','#newReq','#login','#loginForm','#authorization','.waiting','.browserWait'].filter(s=>
+          '#detail','#syncDialog','#newReq','#login','#loginForm','#authorization','.waiting','.browserWait',
+          '#unbound','#recent','#sessionRows','#projectDialog'].filter(s=>
             visible(s) && one(s).scrollWidth>one(s).clientWidth)""")
         vertical = js("""['#login','#loginForm','#welcomeCloud','#syncDialog','#passwordDialog','#authorization',
           '.waiting','.onboarding main','.browserWait'].filter(s=>
             visible(s) && one(s).scrollHeight>one(s).clientHeight)""")
         assert not overflow and not vertical and not errors, (name, overflow, vertical, errors)
+        assert js("""[...document.querySelectorAll('.sessionRow,#toggleSessions,#bindProject')].every(el=>
+          el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth)""")
         clipped = js("""[...document.querySelectorAll(
             '#devices time,#syncActions button,#accountHeader button,#loginForm .label,#loginForm button,#portalLogin,'+
             '#authorization button,.browserWait button,.matchingCode,.browserLogin,#approveDevice,#approveAccount'
@@ -475,6 +481,135 @@ def verify_browser_login(root, screenshots):
             assert load_config(desktop)["sync"]["username"] == "Demo"
 
 
+def session_projection(folder, repo, home):
+    now = datetime.now().astimezone()
+    data = [
+        ("优化搜索建议的排序", "feat/search", "codex", "running"),
+        ("核对手机端目录导航", "fix/mobile-nav", "claude", "running"),
+        ("补齐导出文件的权限检查", "fix/export", "antigravity", "failed"),
+        ("调整文档编辑器快捷键", "feat/shortcuts", "cursor", "completed"),
+        ("整理发布说明与迁移步骤", "docs/release", "codex", "settled"),
+        ("验证多人协作时的冲突提示", "test/conflicts", "claude", "completed"),
+        ("修复标签过滤后的分页", "fix/pagination", "opencode", "settled"),
+        ("简化首次登录流程", "feat/welcome", "antigravity", "settled"),
+        ("归档旧版侧栏设计", "design/sidebar", "pi", "archived"),
+        ("补充离线使用说明", "docs/offline", "codex", "settled"),
+        ("在小屏幕上测试长标题" * 20, "feat/" + "narrow-" * 40, "claude", "settled"),
+        ("回归测试", "qa", "cursor", "settled"),
+    ]
+    threads, runs = [], []
+    for i, (title, branch, provider, status) in enumerate(data):
+        if i % 2 != int(home):
+            continue
+        key = str(i // 2)  # Identical thread IDs on two devices must stay distinct.
+        when = (now - timedelta(minutes=3 + i * 7)).isoformat()
+        threads.append(dict(thread_id=key, title=title, branch=branch, updated_at=when,
+                            default_provider=provider + "-instance", archived_at=when if status == "archived" else None,
+                            payload={"settledAt": when} if status == "settled" else {}))
+        runs.append((key, 1, status))
+    return t3_database(folder, {"p": repo}, threads, runs)
+
+
+def verify_t3_binding(root, screenshots):
+    root.mkdir()
+    home, desk = root / "home", root / "desk"
+    home.mkdir()
+    desk.mkdir()
+    checkout = make_repo(home / "work")
+    repo = make_repo(desk / "work")
+    for path in (checkout, repo):
+        git(path, "branch", "main", "stable")
+        git(path, "branch", "qa", "integration")
+    git(checkout, "branch", "-m", "fix/mobile-nav")
+    git(repo, "branch", "-m", "feat/search")
+    project = dict(id="docs", name="文档协作", repoPath=str(checkout), qaBranch="qa", mainBranch="main",
+                   syncEnabled=True, ownerAuthors=["Developer"])
+    write_json(home / "config.json", dict(defaultProjectId="docs", projects=[project]))
+    session_projection(home / "t3", checkout, True)
+    db_path = session_projection(root / "t3", repo, False)
+    with patch.dict(os.environ, ADMIN_USERNAME="", ADMIN_PASSWORD="", SYNC_TOKEN="", EXTERNAL_AUTH_BASE_URL=""):
+        cloud = sync_server.create_server("127.0.0.1", 0, data_dir=root / "cloud", cookie_secure=False)
+    with serving(cloud) as remote, edge(root / "profile") as page:
+        credentials = dict(username="Demo", password=secrets.token_urlsafe(), serverUrl=remote)
+        assert login(home, dict(credentials, deviceName="家里电脑"), setup=True)["ok"]
+        board = Board(home)
+        with patch.dict(os.environ, T3_USERDATA_DIR=str(home / "t3")):
+            board.sync(fetch=False)
+        board.annotate("branches", "fix/mobile-nav", dict(status="active", summary="手机端目录导航"))
+        for title, status in [("调整搜索建议排序", "doing"), ("优化目录导航", "testing"), ("批量导出文档", "todo"),
+                              ("增加标签筛选", "done")]:
+            board.create_requirement(dict(title=title, status=status))
+        assert sync_project(board)["ok"]
+        assert login(desk, dict(credentials, deviceName="主开发机"))["imported"] == 1
+        ui = controls(page, screenshots)
+        ui.desktop()
+        with serving(server.create_server(root=desk, port=0)) as url:
+            page.open(url + "?desktopPreview=1")
+            ui.until("visible('#bindProject') && visible('#unbound') && !visible('#refresh')")
+            ui.layout("unbound-local")
+            ui.click("#bindProject")
+            ui.until("document.activeElement===one('#repoPath') && one('[name=syncEnabled]').checked")
+            ui.fill("#repoPath", str(repo / "sub"))
+            ui.click("#detectProject")
+            ui.until("!one('#saveProject').disabled && one('[name=qaBranch]').value==='qa'")
+            assert ui.js("one('#projectForm [name=name]').value==='文档协作'")
+            ui.click("#cancelProject")
+            page.call("Page.addScriptToEvaluateOnNewDocument", source="""
+                window.releaseBoardDesktop={isElectron:true,pickDirectory:async()=>window.folder};
+            """)
+            page.open(url)
+            ui.click("#bindProject")
+            ui.until("visible('#bindProject') && !one('#bindProject').disabled && !visible('#projectDialog')")
+            ui.js("window.folder=" + json.dumps(str(repo / "sub")))
+            ui.click("#bindProject")
+            ui.until("visible('#editProject') && !visible('#bindProject') && visible('#toggleSessions')")
+            assert ui.js("one('#projectSelect').options.length===1 && document.querySelectorAll('.sessionRow').length===10")
+            assert ui.js("['主开发机','家里电脑','进行中','出错','已归档','已完结','待继续','Antigravity','feat/search']"
+                         ".every(value=>one('#recent').innerText.includes(value))")
+            assert Board(desk).config["repoPath"] == str(repo)
+            ui.click("#toggleSessions")
+            assert ui.js("document.querySelectorAll('.sessionRow').length===12")
+            ui.layout()
+            ui.click("#toggleSessions")
+            ui.click("#sessionHeading")
+            assert not ui.js("visible('#sessionRows')")
+            ui.click("#sessionHeading")
+            assert ui.js("visible('#sessionRows')")
+            ui.click("#editProject")
+            ui.until("one('#projectForm [name=ownerAuthors]').value==='Developer'")
+            ui.fill("#projectForm [name=ownerAuthors]", "Developer, Reviewer")
+            ui.click("#saveProject")
+            ui.until("!visible('#projectDialog')")
+            assert Board(desk).config["ownerAuthors"] == ["Developer", "Reviewer"]
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE orchestration_v2_projection_threads SET title=?,updated_at=? WHERE thread_id='0'",
+                           ("改进搜索建议的相关性排序", scanner.now()))
+            page.open(url)
+            ui.until("one('#recent')?.innerText.includes('改进搜索建议') && !one('#refresh').disabled")
+            ui.until("!visible('#toast')")
+            ui.layout("sessions-desktop-1160x760")
+            ui.desktop(860, 560)
+            ui.layout("sessions-desktop-860x560")
+            ui.click("#toggleSessions")
+            ui.layout()
+            assert ("/api/refresh", 200) in ui.requests
+        page.open(remote)
+        ui.until("visible('#loginUsername')")
+        ui.fill("#loginUsername", credentials["username"])
+        ui.fill("#loginPassword", credentials["password"])
+        ui.click("#loginButton")
+        ui.until("visible('#toggleSessions') && one('#recent').innerText.includes('改进搜索建议')")
+        ui.mobile(390)
+        assert not ui.js("visible('#bindProject') || visible('#editProject') || visible('#refresh')")
+        ui.layout("sessions-mobile-390")
+        ui.click("#toggleSessions")
+        ui.layout()
+        ui.mobile(320)
+        ui.layout()
+        page.open("about:blank")
+        print("Folder binding, cached startup, 12 scanned sessions on two devices and cloud mobile layout OK.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--screenshots", type=Path)
@@ -488,7 +623,8 @@ def main():
             cloud = sync_server.create_server("127.0.0.1", 0, data_dir=root / "cloud", cookie_secure=False)
             empty = sync_server.create_server("127.0.0.1", 0, data_dir=root / "empty", cookie_secure=False)
             private = sync_server.create_server("127.0.0.1", 0, data_dir=root / "private-cloud", cookie_secure=False)
-        with serving(cloud) as remote, serving(empty) as blank, patch("state_store.ROOT", root):
+        with (serving(cloud) as remote, serving(empty) as blank, patch("state_store.ROOT", root),
+              patch.dict(os.environ, T3_USERDATA_DIR=str(root / "t3"))):
             desktop = sample(root, remote, credentials)
             fresh = root / "new"
             fresh.mkdir()
@@ -502,6 +638,7 @@ def main():
                 assert [p["syncEnabled"] for p in load_config(desktop)["projects"]] == [True, False, True]
                 assert {p["id"] for p in cloud.store.projects()} == {"docs", "reports"}
         verify_browser_login(root, screenshots)
+        verify_t3_binding(root / "sessions", screenshots)
 
 
 if __name__ == "__main__":

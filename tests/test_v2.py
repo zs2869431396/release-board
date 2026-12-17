@@ -16,7 +16,7 @@ import scanner
 from server import create_server, runtime_port
 from state_store import (Board, Busy, Locked, ROOT, add_project, default_data_root, exclusive, load_config,
                          normalize_sync, public_sync, render_weekly_report, save_config, view, write_json)
-from tests.test_release_board import facts
+from tests.test_release_board import facts, t3_database
 
 
 def git(path, *args):
@@ -44,6 +44,7 @@ class ProjectsFixture(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(dir=ROOT, prefix=".release-test-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.enterContext(patch.dict(os.environ, T3_USERDATA_DIR=str(self.root / "t3")))
         self.settings = dict(port=18420, staleDays=3, defaultProjectId="alpha",
                              projects=[self.project("alpha"), self.project("beta")])
         write_json(self.root / "config.json", self.settings)
@@ -245,6 +246,42 @@ class StorageTests(ProjectsFixture):
 
 
 class GitTests(ProjectsFixture):
+    def test_t3_matches_checkout_worktree_and_same_origin_only(self):
+        repo = make_repo(self.root / "checkout")
+        linked = self.root / "linked"
+        git(repo, "worktree", "add", "--detach", str(linked))
+        sibling = make_repo(self.root / "sibling")
+        other = make_repo(self.root / "unrelated")
+        projects = {"exact": repo, "worktree": linked, "sibling": sibling, "other": other,
+                    "missing": self.root / "missing"}
+        t3_database(self.root / "t3", projects, [dict(project_id=k, thread_id=k) for k in projects])
+
+        def matches():
+            return {row["sessionId"] for row in scanner.scan_t3_sessions(repo)}
+
+        self.assertEqual(matches(), {"exact", "worktree"})
+        git(repo, "remote", "add", "origin", f"https://user:{os.urandom(8).hex()}@example.invalid/Org/Project.GIT")
+        git(sibling, "remote", "add", "origin", "git@example.invalid:org/project")
+        git(other, "remote", "add", "origin", "ssh://git@example.invalid/org/other.git")
+        self.assertEqual(matches(), {"exact", "worktree", "sibling"})
+        git(sibling, "remote", "set-url", "origin", "ssh://git@example.invalid/org/project.git/")
+        self.assertEqual(matches(), {"exact", "worktree", "sibling"})
+        git(sibling, "remote", "set-url", "origin", "ssh://git@example.invalid/other/project.git")
+        self.assertEqual(matches(), {"exact", "worktree"})
+
+    def test_t3_refresh_merges_manual_sessions_and_keeps_device_identity_offline(self):
+        repo = make_repo(self.root / "beta")
+        t3_database(self.root / "t3", {"p": repo}, [dict(thread_id="t3", title="更新说明", branch="feat/demo")])
+        self.beta.sync_sessions([dict(sessionId="manual"), dict(sessionId="t3", deviceId="remote", deviceName="Other")])
+        for _ in range(2):
+            board = Board(self.root, project="beta")
+            rows = board.sync(fetch=False)["recentSessions"]
+            self.assertEqual(len(rows), 3)
+            current = load_config(self.root)["sync"]["deviceId"]
+            self.assertTrue(current)
+            self.assertEqual({r.get("deviceId") for r in rows if r["sessionId"] == "t3"}, {current, "remote"})
+            self.assertEqual(next(r for r in rows if r.get("deviceId") == current)["deviceName"], socket.gethostname())
+
     def test_new_local_repository_then_first_commit_and_local_branches(self):
         repo = self.root / "New App"
         repo.mkdir()
@@ -543,6 +580,33 @@ class InterfaceTests(ProjectsFixture):
         self.assertEqual(request("health")["defaultProjectId"], "demo-app")
         self.assertEqual(load_config(self.root)["port"], 18555)
         self.assertEqual(request("state")["staleDays"], 10)
+
+    def test_edit_project_preserves_id_private_settings_and_rejects_invalid_updates(self):
+        request = self.http_client()
+        repo = make_repo(self.root / "first checkout")
+        request("projects/update", dict(id="alpha", repoPath=str(repo / "sub")))
+        registered = request("projects")["projects"][0]
+        self.assertEqual(registered["repoPath"], str(repo))
+        self.assertEqual(registered["name"], "Alpha")
+        self.assertEqual(registered["ownerAuthors"], ["Developer"])
+        self.assertNotIn("obsidianMemoPath", registered)
+        linked = self.root / "second checkout"
+        git(repo, "worktree", "add", "--detach", str(linked))
+        updated = request("projects", dict(id="alpha", repoPath=str(repo), name="Edited", qaBranch="integration",
+                                           mainBranch="stable", ownerAuthors=["Dev", "Another"], syncEnabled=True))
+        self.assertEqual(updated, request("projects")["projects"][0])
+        self.assertEqual(request("state")["prodRawCount"], 1)
+        self.assertEqual(Board(self.root).memo, self.alpha.memo)
+        before = (self.root / "config.json").read_bytes()
+        for item in (dict(id="beta", repoPath=str(linked)), dict(id="beta", repoPath=str(repo)),
+                     dict(id="alpha", repoPath=""), dict(id="alpha", repoPath=str(self.root / "missing")),
+                     dict(id="missing", name="test"), dict(id="alpha", name=""), dict(id="alpha", azure={}),
+                     dict(id="alpha", ownerAuthors="invalid"), dict(id="alpha", syncEnabled="yes")):
+            request("projects/update", item, 400)
+        request("projects/update", dict(id="alpha", qaBranch="unknown"), 503)
+        request("projects/update", dict(id="alpha", name="Cross"), 403, Origin="https://outside.invalid")
+        self.assertEqual((self.root / "config.json").read_bytes(), before)
+        self.assertEqual(len(request("projects")["projects"]), 2)
 
     def test_http_isolation_project_management_and_default_frontend(self):
         repo = make_repo(self.root / "Third Repo")

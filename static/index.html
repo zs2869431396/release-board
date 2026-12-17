@@ -150,7 +150,16 @@
         </div>
       </section>
       <header>
-        <div><h1 id="heading">一屏总览</h1><small id="unbound" hidden>云端同步项目（未绑定本地仓库）</small></div>
+        <div>
+          <div class="pageTitle">
+            <h1 id="heading">一屏总览</h1>
+            <button id="editProject" data-icon="edit" aria-label="编辑当前项目" title="编辑当前项目" hidden></button>
+          </div>
+          <div id="unbound" hidden>
+            <small>云端同步项目（未绑定本地仓库）</small>
+            <button id="bindProject" data-icon="folder">绑定本机文件夹</button>
+          </div>
+        </div>
         <div id="tools">
           <label id="filter" hidden><input type="checkbox" id="hide" checked>隐藏已放弃</label>
           <label id="searchBox" data-icon="search" hidden><input type="search" id="search" placeholder="搜索功能或备注" aria-label="搜索功能或备注"></label>
@@ -190,7 +199,7 @@
         <label><span class="label">主分支</span><input name="mainBranch" required></label>
       </div>
       <label data-local><span class="label">我的提交署名</span><input name="ownerAuthors" placeholder="多个署名用逗号分隔，选填"></label>
-      <label class="checkLabel" data-local><input type="checkbox" name="syncEnabled">开启此项目的云同步（默认关闭）</label>
+      <label class="checkLabel" data-local><input type="checkbox" name="syncEnabled">开启此项目的云同步（含近期会话元数据）</label>
       <p id="projectError" role="alert" hidden></p>
       <div class="dialogActions">
         <button type="button" id="deleteProject" hidden>移除当前项目</button>
