@@ -16,10 +16,10 @@ import scanner
 from state_store import (Board, Busy, LISTS, MILESTONES, PRIORITY, REQ_FIELDS, REQ_STATUS, SESSION_FIELDS,
                          SHARED_SESSION_LIMIT, STATUS, SYNC_DEFAULTS, branch_key, default_entry, empty_state, exclusive,
                          default_server_url, init_requirements, load_config, normalize_server_url, normalize_sync, public_sync,
-                         resolve_project, safe, save_config, validate_project_id)
+                         resolve_project, safe, save_config, validate_project_id, validate_fingerprint, auto_bind_projects)
 
 MAX_BYTES = 8 * 1024 * 1024
-PROJECT_FIELDS = ("projectId", "projectName", "qaBranch", "mainBranch", "updatedAt")
+PROJECT_FIELDS = ("projectId", "projectName", "qaBranch", "mainBranch", "repoFingerprint", "updatedAt")
 ENTRY_FIELDS = ("summary", "status", "note")
 ROW_META = ("updatedAt", "updatedBy", "userLockedFields", "lockedFields", "fieldUpdatedAt", "fieldUpdatedBy")
 SESSION_KEYS = (*SESSION_FIELDS, "branch", "status", "linkedAt", "updatedAt", "deviceId", "deviceName", "environmentId")
@@ -87,6 +87,9 @@ def scrub_project_payload(state, project=None, sync=None, *, device_id=None, dev
     if project:
         payload.update(projectId=project["id"], projectName=project["name"],
                        qaBranch=project["qaBranch"], mainBranch=project["mainBranch"])
+        payload["repoFingerprint"] = project.get("repoFingerprint", "")
+    if "repoFingerprint" in payload:
+        payload["repoFingerprint"] = validate_fingerprint(payload["repoFingerprint"])
     payload["nextReqSeq"] = state.get("nextReqSeq", 1)
     payload["deletedRequirements"] = state.get("deletedRequirements", {})
     payload["recentSessions"] = _sessions(state.get("recentSessions", []), device)
@@ -107,6 +110,11 @@ def scrub_project_payload(state, project=None, sync=None, *, device_id=None, dev
     if device_id and project.get("repoPath", True) and "facts" in state:
         if state["facts"] or device_id not in snapshots:
             snapshots[device_id] = _snapshot(state["facts"], device_id, device["deviceName"])
+        # A session-only refresh also retires completed threads on other devices.
+        if state.get("sessionsScannedAt"):
+            snapshot = snapshots[device_id]
+            if not state["facts"] or _time(state["sessionsScannedAt"]) > _time(snapshot["syncedAt"]):
+                snapshot["syncedAt"] = state["sessionsScannedAt"]
     # Mark only IDs already present in the portable list. This lets a later scan
     # retire live tasks without treating manually entered statuses as disposable.
     for row in payload["recentSessions"]:
@@ -262,6 +270,7 @@ def _check_row(row, fields):
 
 def validate_payload(shared, project_id):
     """Reject unusable records before they can replace a good snapshot on either side."""
+    validate_fingerprint(shared.get("repoFingerprint", ""))
     if (shared.get("projectId", project_id) != validate_project_id(project_id)
             or type(shared["nextReqSeq"]) is not int or shared["nextReqSeq"] < 1):
         raise ValueError("项目快照无效。")
@@ -348,7 +357,7 @@ class SyncClient:
         headers = {"Content-Type": "application/json"}
         if not public:
             if not token:
-                return dict(ok=False, error=EXPIRED if self.options["username"] else "请先登录。")
+                return dict(ok=False, status=401, error=EXPIRED if self.options["username"] else "请先登录。")
             headers["Authorization"] = "Bearer " + token
             if self.options["username"]:
                 headers["X-Board-Device-Name"] = quote(self.options["deviceName"] or socket.gethostname(), safe="")
@@ -419,7 +428,7 @@ class SyncClient:
             devices = response.get("devices")
             if not isinstance(devices, list) or not all(isinstance(row, dict) for row in devices):
                 return dict(ok=False, error="远端设备列表无效。")
-            fields = ("id", "deviceId", "deviceName", "createdAt", "lastSeenAt", "current")
+            fields = ("id", "deviceId", "deviceName", "createdAt", "lastSeenAt", "current", "online")
             return dict(ok=True, devices=[select(row, fields) for row in devices])
         return dict(ok=True)
 
@@ -428,6 +437,9 @@ class SyncClient:
         if reply["ok"] and not isinstance(reply.get("projects"), list):
             return dict(ok=False, error="远端项目列表无效。")
         return reply
+
+    def heartbeat(self):
+        return self._request("sync/heartbeat", {})
 
     def test_connection(self):
         reply = self.list_remote_projects()
@@ -523,7 +535,7 @@ def _sync_error(board, message):
     return dict(ok=False, error=message, projectId=board.id)
 
 
-def sync_project(board, *, timeout=None):
+def sync_project(board, *, timeout=None, pull_only=False):
     if not board.sync_enabled:
         return dict(ok=False, projectId=board.id, error="该项目未启用云同步。")
     try:
@@ -535,14 +547,23 @@ def sync_project(board, *, timeout=None):
                     return dict(ok=False, error="该项目未启用云同步。")
                 options = settings["sync"]
                 board.settings["sync"] = options
-            payload = scrub_project_payload(local.read(), local.config, options)
-            # Only this device can publish its scan. Other devices' snapshots are read-only caches.
-            device_id = options["deviceId"]
-            payload["deviceId"] = scrub(device_id, options["token"])
-            own = select(payload["deviceSnapshots"], (payload["deviceId"],)) if local.config["repoPath"] else {}
-            payload["recentSessions"] = list(_current_sessions(payload, own))
-            payload["deviceSnapshots"] = own
-            response = SyncClient(options, timeout=timeout).sync_project(local.id, payload)
+            # Older installations have no fingerprint. Probe the checkout outside
+            # the config lock, then persist only after rechecking the same binding.
+            fingerprint = local.config.get("repoFingerprint") or scanner.repo_fingerprint(local.config["repoPath"])
+            before = local.read()
+            # Clean replicas can consume an SSE notification with a GET. Echoing a
+            # POST for every remote version would keep two idle desktops syncing.
+            if (pull_only and before.get("syncedVersionToken") == before["versionToken"]
+                    and fingerprint == local.config.get("repoFingerprint", "")):
+                response = SyncClient(options, timeout=timeout).get_project(local.id)
+            else:
+                payload = scrub_project_payload(before, dict(local.config, repoFingerprint=fingerprint), options)
+                device_id = scrub(options["deviceId"], options["token"])
+                payload["deviceId"] = device_id
+                own = select(payload["deviceSnapshots"], (device_id,)) if local.config["repoPath"] else {}
+                payload["recentSessions"] = list(_current_sessions(payload, own))
+                payload["deviceSnapshots"] = own
+                response = SyncClient(options, timeout=timeout).sync_project(local.id, payload)
             if not response["ok"]:
                 if response.get("status") == 401 and not expire_session(board.root, options):
                     return dict(ok=False, projectId=board.id, error="登录状态已更改，请重试。")
@@ -555,12 +576,24 @@ def sync_project(board, *, timeout=None):
                 current = load_config(board.root) if (board.root / "config.json").is_file() else settings
                 if current.get("sync") != options or resolve_project(current, board.id) != local.config:
                     return dict(ok=False, error="同步配置已更改，已跳过合并。")
+                project = resolve_project(current, board.id)
+                if not project.get("repoPath"):
+                    fingerprint = remote.get("repoFingerprint") or fingerprint
+                if fingerprint and fingerprint != project.get("repoFingerprint"):
+                    project["repoFingerprint"] = fingerprint
+                    save_config(board.root, current)
                 with exclusive(local.state_lock):
                     state = local.read()
+                    if (pull_only and state["versionToken"] == state.get("syncedVersionToken")
+                            and state.get("remoteVersionToken")
+                            and state["remoteVersionToken"] == response["merged"].get("versionToken")):
+                        return dict(ok=True, projectId=local.id, unchanged=True)
                     latest = scrub_project_payload(state, local.config, options)
                     merged = merge_project_state(latest, remote)
                     board_state(merged, state, token=options["token"])
-                    local.save_synced_state(state, response["serverTime"])
+                    local.save_synced_state(state, response["serverTime"],
+                                            remote_version=response["merged"].get("versionToken"),
+                                            synced=before["versionToken"] == state["versionToken"])
             return dict(ok=True, projectId=local.id, lastSyncedAt=state["lastSyncedAt"],
                         requirementCount=len(state["requirements"]))
     except Busy:
@@ -660,6 +693,12 @@ def finish_login(root, previous, options, response, import_all, *, setup=False):
             or not valid_device_token(token)):
         return dict(ok=False, error="服务器未返回有效的设备登录信息。")
     options.update(username=name.strip(), token=token)
+    # A manual-import login defers only projects that already existed at login.
+    # Later creations must still arrive through the event stream.
+    deferred = []
+    if not import_all and not setup:
+        listing = SyncClient(options).list_remote_projects()
+        deferred = [p["id"] for p in listing.get("projects", []) if isinstance(p, dict) and isinstance(p.get("id"), str)]
     with exclusive(root / ".config.lock"):
         current = load_config(root)
         if current.get("sync", SYNC_DEFAULTS) != previous:
@@ -668,6 +707,9 @@ def finish_login(root, previous, options, response, import_all, *, setup=False):
             # Consent to publish local projects is specific to the original server.
             for project in current["projects"]:
                 project["syncEnabled"] = False
+        current.pop("deferredImports", None)
+        if deferred:
+            current["deferredImports"] = deferred
         current["sync"] = options
         saved = save_config(root, current)
     result = dict(ok=True, sync=public_sync(saved))
@@ -692,6 +734,7 @@ def finish_login(root, previous, options, response, import_all, *, setup=False):
                 result["imported"] += 1
             except (Busy, OSError, ValueError, TypeError, KeyError):
                 result["warning"] = "部分项目未能导入，请在同步设置中重试。"
+    auto_bind_projects(root)
     result["results"] = sync_all(root, load_config(root)).get("results", [])
     result["sync"] = public_sync(load_config(root))
     return result
@@ -790,7 +833,8 @@ def import_remote_project(root, project_id, *, expected_sync=None):
         shared = merge_project_state({}, remote)
         state = board_state(shared)
         item = dict(id=project_id, name=remote["projectName"], qaBranch=remote["qaBranch"],
-                    mainBranch=remote["mainBranch"], repoPath="", syncEnabled=True)
+                    mainBranch=remote["mainBranch"], repoPath="", syncEnabled=True,
+                    repoFingerprint=remote.get("repoFingerprint", ""))
         _time(response["serverTime"])
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
         return dict(ok=False, error="远端项目快照无效。")
@@ -800,37 +844,65 @@ def import_remote_project(root, project_id, *, expected_sync=None):
             raise ValueError("同步配置已更改。")
         if not current["projects"]:
             current["defaultProjectId"] = project_id
+        if any(p["id"] == project_id for p in current["projects"]):
+            raise ValueError("本机已有该项目。")
         current["projects"].append(item)
         board = Board(root, current, project=project_id)
         with exclusive(board.state_lock):
             if board.path.exists():
                 raise ValueError("此 ID 已有保留数据。")
-            board.save_synced_state(state, response["serverTime"])
+            board.save_synced_state(state, response["serverTime"], remote_version=response["merged"].get("versionToken"))
             save_config(root, current)
+    if expected_sync is None:
+        for bound in auto_bind_projects(root):
+            if bound.id == project_id:
+                item = bound.config
+            if bound.sync_enabled:
+                sync_project(bound)
     return dict(ok=True, project=item, projectId=project_id)
 
 
 class BackgroundSync:
     """Coalesce overlapping requests into one trailing push per local project."""
-    def __init__(self):
+    def __init__(self, changed=None):
         self.lock = threading.Lock()
         self.pending = {}
+        self.changed = changed
+        self.closed = False
+        self.workers = set()
 
-    def submit(self, board):
+    def submit(self, board, *, pull_only=False):
         if not board.sync_enabled:
             return
         with self.lock:
-            if board.id in self.pending:
-                self.pending[board.id] = board
+            if self.closed:
                 return
-            self.pending[board.id] = None
-            threading.Thread(target=self._run, args=(board,), daemon=True).start()
+            if board.id in self.pending:
+                previous = self.pending[board.id]
+                self.pending[board.id] = (board, pull_only and (not previous or previous[1]))
+                return
+            self.pending[board.id] = (board, pull_only)
+            worker = threading.Thread(target=self._run, args=(board,), daemon=True)
+            self.workers.add(worker)
+            worker.start()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            workers = list(self.workers)
+        for worker in workers:
+            worker.join(timeout=6)
 
     def _run(self, board):
-        while board:
-            sync_project(board)
+        while True:
             with self.lock:
-                key = board.id
-                board = self.pending.pop(key)
-                if board:
-                    self.pending[key] = None
+                request = self.pending[board.id]
+                if not request or self.closed:
+                    self.pending.pop(board.id)
+                    self.workers.discard(threading.current_thread())
+                    return
+                board, pull_only = request
+                self.pending[board.id] = None
+            result = sync_project(board, timeout=5, pull_only=pull_only)
+            if self.changed and not self.closed and not result.get("unchanged"):
+                self.changed(board.id)

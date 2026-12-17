@@ -1,5 +1,7 @@
 *
 !server.py
+!ai_connect.py
+!updater.py
 !sync_server.py
 !sync_engine.py
 !scanner.py

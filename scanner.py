@@ -1,4 +1,5 @@
 """Local Git history, T3 session metadata and read-only Azure VM metadata."""
+import hashlib
 import json
 import os
 import re
@@ -154,6 +155,74 @@ def _git_identity(path):
     return None, None
 
 
+def repo_fingerprint(repo_path):
+    """Hash only the protocol-independent origin identity. Local remotes stay private."""
+    if not repo_path or not Path(repo_path).is_dir():
+        return ""
+    _, origin = _git_identity(Path(repo_path).resolve())
+    if not origin:
+        return ""
+    host, port, path = origin
+    endpoint = host + (f":{port}" if port else "") + "/" + path
+    return hashlib.sha256(endpoint.encode()).hexdigest()
+
+
+def t3_directory(userdata_dir=None):
+    return Path(userdata_dir or os.environ.get("T3_USERDATA_DIR") or Path.home() / ".t3" / "userdata")
+
+
+@lru_cache(maxsize=256)
+def _discovered_checkout(folder, git_stamps):
+    return detect_project(folder)
+
+
+def discover_t3_projects(userdata_dir=None):
+    """Read the projection only. Close SQLite before probing any checkout."""
+    try:
+        path = t3_directory(userdata_dir) / "statev2.sqlite"
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(projection_projects)")}
+            label = next((k for k in ("name", "title", "display_name") if k in columns), "NULL")
+            rows = db.execute(f"SELECT workspace_root, {label} FROM projection_projects WHERE deleted_at IS NULL").fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+    def probe(row):
+        folder, name = row
+        try:
+            if not isinstance(folder, str) or not Path(folder).is_absolute() or not Path(folder).is_dir():
+                return None
+            repo = Path(folder).resolve()
+            common, _ = _git_identity(repo)
+            if common:
+                # Cache local branch probing across unrelated T3 WAL writes.
+                stamps = []
+                for path in (repo / ".git", repo / ".git/HEAD", common / "config", common / "packed-refs",
+                             common / "refs/heads", common / "refs/remotes/origin"):
+                    try:
+                        stamps.append(path.stat().st_mtime_ns)
+                    except OSError:
+                        stamps.append(None)
+                project = _discovered_checkout(repo, tuple(stamps)).copy()
+            else:
+                project = dict(name=repo.name, repoPath=str(repo), repoFingerprint="",
+                               qaBranch="origin/qa", mainBranch="origin/main")
+            if isinstance(name, str) and name.strip():
+                project["name"] = name.strip()
+            return {key: project[key] for key in ("name", "repoPath", "repoFingerprint", "qaBranch", "mainBranch")}
+        except (ValueError, ScanError, OSError, RuntimeError):
+            return None
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for project in pool.map(probe, rows):
+            if project:
+                found.setdefault(Path(project["repoPath"]), project)
+    return list(found.values())
+
+
 def _matching_t3_projects(db, repo):
     roots = defaultdict(list)
     for key, root in db.execute("SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"):
@@ -284,8 +353,7 @@ def scan_t3_sessions(repo_path, *, limit=25, userdata_dir=None):
         return []
     try:
         repo = Path(repo_path).resolve()
-        directory = userdata_dir or os.environ.get("T3_USERDATA_DIR") or Path.home() / ".t3" / "userdata"
-        db_path = Path(directory) / "statev2.sqlite"
+        db_path = t3_directory(userdata_dir) / "statev2.sqlite"
         if not repo.is_dir() or not db_path.is_file():
             return []
         uri = db_path.absolute().as_uri() + "?mode=ro"
@@ -323,7 +391,8 @@ def detect_project(repo_path):
         author = git(project, "config", "--get", "user.name").strip()
     except ScanError:
         author = ""
-    return dict(project, qaBranch=qa, mainBranch=main, ownerAuthors=[author] if author else [])
+    return dict(project, qaBranch=qa, mainBranch=main, repoFingerprint=repo_fingerprint(root),
+                ownerAuthors=[author] if author else [])
 
 
 def sha(value):

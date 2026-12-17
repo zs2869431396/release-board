@@ -50,7 +50,7 @@ def processes(env):
 def check_payload(resources):
     backend, runtime = resources / "backend", resources / "runtime/python"
     names = {"assets/app.ico", "LICENSE", "server.py", "sync_server.py", "sync_engine.py", "scanner.py",
-             "state_store.py", "mcp_server.py", "board_cli.py", "static/board.js", "static/board.css", "static/index.html"}
+             "state_store.py", "ai_connect.py", "updater.py", "mcp_server.py", "board_cli.py", "static/board.js", "static/board.css", "static/index.html"}
     if (backend / "defaults.json").exists():
         names.add("defaults.json")
     assert {p.relative_to(backend).as_posix() for p in backend.rglob("*") if p.is_file()} == names

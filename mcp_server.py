@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from scanner import ScanError
-from state_store import (Board, Busy, Locked, PRIORITY, REQ_FIELDS, REQ_STATUS, STATUS,
+from state_store import (APP_VERSION, Board, Busy, Locked, PRIORITY, REQ_FIELDS, REQ_STATUS, STATUS,
                          branch_key, default_data_root, find_requirement, safe, view)
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -87,7 +87,7 @@ def call_tool(name, arguments, *, root=None):
     if board.sync_enabled:
         from sync_engine import sync_project
 
-        synced = sync_project(board, timeout=2)
+        synced = sync_project(board, timeout=5)
         if synced["ok"] and name == "board_sync":
             return context(view(board.read()))
         if synced["ok"] and name == "board_sessions_sync":
@@ -141,7 +141,7 @@ def dispatch(request, *, root=None):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
-                      capabilities={"tools": {}}, serverInfo=dict(name="release-board", version="2.3.0"))
+                      capabilities={"tools": {}}, serverInfo=dict(name="release-board", version=APP_VERSION))
     elif method == "ping":
         result = {}
     elif method == "tools/list":

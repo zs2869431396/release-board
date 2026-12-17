@@ -551,7 +551,7 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(self.cli(a, "sync-remote-projects")["projects"][0]["requirementCount"], 1)
         c = self.root / "C"
         c.mkdir()
-        local = self.start(server.create_server(root=c, port=0))
+        local = self.start(server.create_server(root=c, port=0, realtime=False))
         self.request("/api/sync/setup", dict(self.credentials, serverUrl=self.url), target=local)
         remote = self.request("/api/sync/remote-projects", target=local)["projects"][0]
         self.assertEqual(remote["id"], "demo")
@@ -696,7 +696,7 @@ class CloudTests(unittest.TestCase):
         a, b = self.device("A"), self.device("B")
         b.create_requirement(dict(title="remote only"))
         self.push(b)
-        local = self.start(server.create_server(root=a.root, port=0))
+        local = self.start(server.create_server(root=a.root, port=0, realtime=False))
         real_push = SyncClient.sync_project
 
         def disable(client, key, payload):
@@ -911,7 +911,8 @@ class CloudTests(unittest.TestCase):
     def test_desktop_browser_login_cancel_deny_expire_import_and_change_server(self):
         session = self.web_session()
         board = self.device("local")
-        local = self.start(server.create_server(board, port=0))
+        # Exercise explicit import and cancellation without the separate automatic importer.
+        local = self.start(server.create_server(board, port=0, realtime=False))
         path = board.root / "config.json"
         initial = path.read_bytes()
         self.remote.store.create(dict(id="cloud", name="Cloud"))

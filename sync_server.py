@@ -6,18 +6,19 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
+import stat
 import threading
 import time
 from http.client import HTTPException
 from http.cookies import CookieError, SimpleCookie
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import scanner
-from server import BaseHandler, STATIC
+from server import BaseHandler, BoardServer, LocalEventHub, STATIC
 from state_store import (ROOT, Busy, annotate_entry, append_requirement, delete_requirement, edit_requirement,
                          empty_state, exclusive, find_requirement, normalize_config, render, render_requirements,
                          render_weekly_report, validate_project_id, view, write_json)
@@ -33,9 +34,50 @@ COOKIE = "board_session"
 SYNC_PREFIX = "/api/sync/project/"
 
 
+class EventHub(LocalEventHub):
+    def __init__(self):
+        super().__init__()
+        self.online_devices = {}
+
+    def online(self):
+        with self.lock:
+            now = time.time()
+            stale = [key for key, row in self.online_devices.items()
+                     if not row["connections"] and now - row["lastSeenAt"] >= 45]
+            for key in stale:
+                del self.online_devices[key]
+            devices = [row.copy() for row in self.online_devices.values()]
+            if stale:
+                self.publish("presence", devices=devices)
+            return devices
+
+    def presence(self, session, delta=0):
+        with self.lock:
+            key = session["deviceId"]
+            previous = self.online_devices.get(key, {})
+            identity = previous if delta < 0 and previous else session
+            row = dict(select(identity, ("deviceId", "deviceName", "username")),
+                       connections=max(0, previous.get("connections", 0) + delta), lastSeenAt=time.time())
+            self.online_devices[key] = row
+            if not previous or delta or row["deviceName"] != previous["deviceName"]:
+                self.publish("presence")
+            return self.online()
+
+    def publish(self, kind, project=None, devices=None):
+        project = project or {}
+        self.broadcast(dict(type=kind, projectId=project.get("projectId"), versionToken=project.get("versionToken"),
+                            onlineDevices=self.online() if devices is None else devices, at=scanner.now()))
+
+
+class CloudServer(BoardServer):
+    def service_actions(self):
+        self.hub.online()
+
+
 def project_info(state):
     project = dict(id=state["projectId"], name=state.get("projectName", state["projectId"]),
                    qaBranch=state.get("qaBranch", "origin/qa"), mainBranch=state.get("mainBranch", "origin/main"))
+    project["repoFingerprint"] = state.get("repoFingerprint", "")
     normalize_config(dict(defaultProjectId=project["id"], projects=[dict(project, repoPath="")]))
     return project
 
@@ -236,7 +278,7 @@ class Account:
         message = f"{expiry}.{self.data['generation']}.{self.browser}"
         return message + "." + self.sign(message)
 
-    def authenticate(self, headers, fallback, upstream):
+    def authenticate(self, headers, fallback, upstream, *, touch=True):
         values = headers.get_all("Authorization", [])
         if values:
             if len(values) != 1 or not values[0].startswith("Bearer "):
@@ -259,7 +301,7 @@ class Account:
                     # A local rename travels with the next authenticated request, including a device listing.
                     name = unquote(headers.get("X-Board-Device-Name", ""))
                     name = device_field(name, session["deviceName"])
-                    if session["lastSeenAt"] < self.now or name != session["deviceName"]:
+                    if touch and (session["lastSeenAt"] < self.now or name != session["deviceName"]):
                         session.update(lastSeenAt=self.now, deviceName=name)
                         self.save()
                     return True
@@ -424,6 +466,7 @@ class CloudStore:
     def __init__(self, directory, token=""):
         base = external_url("EXTERNAL_AUTH_BASE_URL")
         self.external = ExternalAuth(base) if base else None
+        self.hub = EventHub()
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = self.root / ".projects.lock"
@@ -468,6 +511,7 @@ class CloudStore:
         path.parent.mkdir(exist_ok=True)
         write_json(path, state)
         self.write_index(projects)
+        self.hub.publish("project", state)
         return state
 
     def sync(self, key, payload):
@@ -502,13 +546,35 @@ class CloudStore:
         if self.path(key).exists():
             raise ValueError("项目已存在。")
         return self.sync(key, dict(projectId=key, projectName=name,
-                                   **select(body, ("qaBranch", "mainBranch"))))
+                                   **select(body, ("qaBranch", "mainBranch", "repoFingerprint"))))
+
+    def release(self):
+        directory = self.root / "releases"
+        manifest = directory / "latest.json"
+        if directory.is_symlink() or directory.resolve() != directory or manifest.is_symlink():
+            raise ValueError("无效的发行目录。")
+        if not manifest.exists():
+            return None
+        if not manifest.is_file() or manifest.stat().st_size > 65536:
+            raise ValueError("无效的发行清单。")
+        info = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        name = info["file"]
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,200}", name) or name.endswith((" ", "."))
+                or not re.fullmatch(r"[a-fA-F0-9]{64}", info["sha256"])
+                or not re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?", info["version"])
+                or not isinstance(info.get("notes", ""), str)):
+            raise ValueError("无效的发行清单。")
+        path = directory / name
+        if path.is_reserved() or path.is_symlink() or path.resolve() != path or not path.is_file():
+            raise ValueError("无效的发行文件。")
+        return path, info
 
     def model(self, shared):
         projects = self.projects()
         state = board_state(shared) if shared else empty_state()
         active = state.get("projectId")
         return dict(view(state), mode="cloud", projects=projects, activeProjectId=active, projectId=active,
+                    onlineDevices=self.hub.online(), repoFingerprint=shared.get("repoFingerprint", ""),
                     empty=not projects, azureEnabled=False, staleDays=7,
                     syncStatus=dict(enabled=True, lastSyncedAt=shared.get("updatedAt"), lastSyncError=None))
 
@@ -666,9 +732,45 @@ class CloudHandler(BaseHandler):
         with exclusive(store.lock):
             account = Account(store.auth, store.external)
             result, cookie = self.authorized(account, route, {k: v[0] for k, v in query.items()}, body, upstream)
+        if method == "GET" and route == "/api/events":
+            reader, ready = result
+            try:
+                self.stream(reader, ready, self.still_authorized)
+            finally:
+                store.hub.unsubscribe(reader)
+                if account.current:
+                    store.hub.presence(account.current, -1)
+            return
+        if method == "GET" and route == "/api/client/download":
+            path, _ = result
+            with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))) as file:
+                meta = os.fstat(file.fileno())
+                if not stat.S_ISREG(meta.st_mode) or not os.path.samestat(meta, path.lstat()):
+                    raise ValueError
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(meta.st_size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                shutil.copyfileobj(file, self.wfile, 256 * 1024)
+            return
         if isinstance(result, str):
             return self.reply(result.encode(), content_type="text/plain; charset=utf-8")
         return self.reply(result, cookies=[self.cookie(cookie)] if cookie is not None else [])
+
+    def still_authorized(self):
+        # Revoked devices and expired web sessions must not retain a live feed.
+        store = self.server.store
+        try:
+            upstream = None
+            if store.external and "Authorization" not in self.headers:
+                pair = store.external.cookie_pair(self.headers.get("Cookie", ""))
+                upstream, _ = store.external.request("me", cookie=pair)
+            with exclusive(store.lock):
+                return Account(store.auth, store.external).authenticate(self.headers, store.token, upstream, touch=False)
+        except (Busy, OSError, AuthError, ValueError):
+            return False
 
     def authorized(self, account, route, query, body, upstream):
         method, store = self.command, self.server.store
@@ -687,6 +789,34 @@ class CloudHandler(BaseHandler):
             raise AuthError(401, "需要登录。")
         if method != "GET" and account.browser and not self.same_origin():
             raise AuthError(403, "需要同源请求。")
+        if method == "GET" and route == "/api/events":
+            projects = store.projects()
+            if account.current:
+                store.hub.presence(account.current, 1)
+            reader = store.hub.subscribe()
+            return (reader, dict(onlineDevices=store.hub.online(), projects=projects, serverTime=scanner.now())), None
+        if method == "POST" and route == "/api/sync/heartbeat":
+            if not account.current:
+                raise AuthError(401, "需要设备登录。")
+            return dict(ok=True, onlineDevices=store.hub.presence(account.current)), None
+        if method == "GET" and route in ("/api/client/latest", "/api/client/download"):
+            release = store.release()
+            if route.endswith("/download"):
+                if not release:
+                    raise FileNotFoundError
+                return release, None
+            if not release:
+                return dict(ok=True, available=False), None
+            path, info = release
+            return dict(ok=True, available=True, version=info["version"], sha256=info["sha256"].lower(),
+                        notes=info.get("notes", ""), size=path.stat().st_size, downloadPath="/api/client/download"), None
+        if method == "GET" and route == "/api/auth/devices":
+            result, cookie = account.manage(method, route, body)
+            online = {device["deviceId"] for device in store.hub.online()
+                      if device.get("username", "").casefold() == account.name.casefold()}
+            for device in result["devices"]:
+                device["online"] = device["deviceId"] in online
+            return result, cookie
         if method == "GET" and route.startswith("/api/auth/browser/request/"):
             return account.browser_request(route.removeprefix("/api/auth/browser/request/")), None
         if method == "POST" and route == "/api/auth/browser/approve":
@@ -745,7 +875,7 @@ class CloudHandler(BaseHandler):
     def do_GET(self):
         try:
             self.handle_request()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True
         except AuthError as exc:
             self.reply(dict(ok=False, error=str(exc)), exc.status)
@@ -770,7 +900,8 @@ def create_server(host=None, port=None, *, data_dir=None, token=None, cookie_sec
     host = host or os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "18421")) if port is None else port
     store = CloudStore(data_dir or os.environ.get("DATA_DIR", "./cloud-data"), token)
-    server = ThreadingHTTPServer((host, port), CloudHandler)
+    server = CloudServer((host, port), CloudHandler)
+    server.hub = store.hub
     server.store = store
     server.cookie_secure = os.environ.get("COOKIE_SECURE") == "1" if cookie_secure is None else cookie_secure
     server.attempt_lock = threading.Lock()

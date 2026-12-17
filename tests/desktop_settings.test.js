@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
+const vm = require('node:vm');
 const { dataDirectory, readSettings, windowState } = require('../desktop/settings');
 
 test('explicit data directories and source launches bypass migration', () => {
@@ -35,6 +36,25 @@ test('resume an interrupted migration without overwriting current or legacy data
   dataDirectory(app, env);
   assert.deepEqual(readSettings(path.join(profile, 'config.json')), {});
   assert.equal(fs.existsSync(path.join(profile, 'data', 'new.json')), false);
+});
+
+test('the update bridge exposes no renderer-supplied path or command', async () => {
+  const script = fs.readFileSync(path.join(__dirname, '../desktop/preload.js'), 'utf8');
+  let bridge;
+  const calls = [];
+  const electron = {
+    contextBridge: { exposeInMainWorld: (name, value) => {
+      assert.equal(name, 'releaseBoardDesktop');
+      bridge = value;
+    } },
+    ipcRenderer: { invoke: async (...args) => { calls.push(args); return true; } }
+  };
+  vm.runInNewContext(script, { require: name => {
+    assert.equal(name, 'electron');
+    return electron;
+  } });
+  assert.equal(await bridge.installUpdate('ignore.exe', '/unsafe'), true);
+  assert.deepEqual(calls, [['app:installUpdate']]);
 });
 
 const primary = { workArea: { x: 0, y: 0, width: 1600, height: 1000 } };

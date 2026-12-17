@@ -15,6 +15,7 @@
     {
       "id": "demo-app",
       "syncEnabled": false,
+      "repoFingerprint": "",
       "name": "Demo App",
       "repoPath": "C:\\path\\to\\your-repo",
       "qaBranch": "origin/develop",
@@ -29,6 +30,7 @@
     {
       "id": "demo-service",
       "syncEnabled": false,
+      "repoFingerprint": "",
       "name": "Demo Service",
       "repoPath": "C:\\path\\to\\another-repo",
       "qaBranch": "origin/qa",

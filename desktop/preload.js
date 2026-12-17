@@ -15,5 +15,6 @@ contextBridge.exposeInMainWorld('releaseBoardDesktop', {
   },
   pickDirectory: (defaultPath) => ipcRenderer.invoke('dialog:pickDirectory', defaultPath),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  installUpdate: () => ipcRenderer.invoke('app:installUpdate'),
   getInfo: () => ipcRenderer.invoke('app:getInfo')
 });

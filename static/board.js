@@ -56,7 +56,7 @@ const reqCount=stage=>requirements().filter(r=>stage==="open"?unfinished(r):r.st
 let reqFilter="open", reqWrites=Promise.resolve();
 const nav=[...document.querySelectorAll("nav button")];
 const drafts=new Map();
-let catalog, model, page="overview", selected=null, saving=0, polling=false, switching=false;
+let catalog, model, page="overview", selected=null, saving=0, polling=null, switching=false, signingOut=false;
 let showAllSessions=false, sessionsOpen=null;
 const refreshing=new Set();
 const activeProject=()=>catalog?.projects.find(p=>p.id===model?.projectId);
@@ -65,7 +65,8 @@ const authorizeId=new URLSearchParams(location.search).get("authorize");
 const snapshotsOnly=()=>cloud || activeProject()?.repoPath==="";
 const shortTime=value=>value?.slice(5,16).replace("T"," ")||"";
 const hasAzure=()=>model.azureEnabled??Boolean(model.azure);
-let timer,autoTimer,redraw=false;
+let timer,redraw=false;
+let events, pushTimer, pendingPush=false, eventReady=false, online=[], realtime={};
 const editing=()=>document.activeElement?.matches("#detail textarea,#detail input[data-field],#detail select");
 const draftKey=(kind,key,field,project=model.projectId)=>JSON.stringify([project,kind,key,field]);
 const day=date=>e(date?.slice(5,10)||"");
@@ -123,7 +124,17 @@ function setupDesktop() {
   if (typeof desktop.isMaximized==="function") Promise.resolve(desktop.isMaximized()).then(setMaximized).catch(report);
 }
 
+function closeEvents() {
+  events?.close();
+  events=null;
+  eventReady=false;
+  clearTimeout(pushTimer);
+  pushTimer=null;
+  pendingPush=false;
+}
+
 function showLogin(setup=false,forbidden=false) {
+  closeEvents();
   cloud=true;
   cloudUsername="";
   setupRequired=setup;
@@ -237,6 +248,11 @@ async function loadBoard() {
   await switchProject(localStorage.selectedProjectId,await api("projects"));
   $("login").hidden=true;
   document.body.classList.remove("starting");
+  connectEvents();
+  if (!cloud) {
+    checkUpdate();
+    api("ai/clients").then(renderClients).catch(()=>{});
+  }
 }
 
 function setCredentials(name,password,confirmation,setup) {
@@ -270,14 +286,19 @@ $("loginForm").onsubmit=async event=>{
   } finally { $("loginButton").disabled=false }
 };
 async function cloudLogout() {
+  if (signingOut) return;
+  signingOut=true;
+  closeEvents();
   try {
-    await reqWrites;
+    // Drain an in-flight read before invalidating its browser session.
+    await Promise.all([reqWrites,polling]);
     await api("auth/logout",{});
     showLogin();
   } catch (error) {
+    if (model) connectEvents();
     if (!$("switchAccount").hidden) $("authNote").textContent="退出失败，请稍后重试。";
     else report(error);
-  }
+  } finally { signingOut=false }
 }
 $("logout").onclick=$("emptyLogout").onclick=$("switchAccount").onclick=cloudLogout;
 
@@ -375,7 +396,7 @@ function renderSidebar() {
   const env=(name,text,signal,reason)=>`<div class="env" title="${e(reason||"")}">${dot(signal)}${name}<strong class="${signal}">${e(text)}</strong></div>`;
   const count=model.prodItems.length;
   const snapshots=snapshotsOnly();
-  $("environments").hidden=$("refresh").hidden=$("auto").closest("label").hidden=snapshots;
+  $("environments").hidden=$("refresh").hidden=snapshots;
   $("unbound").hidden=cloud || model.mode!=="local" || !snapshots;
   $("editProject").hidden=cloud || snapshots;
   $("branchLabel").textContent=snapshots?"设备分支":pages.mine;
@@ -415,6 +436,7 @@ function renderSidebar() {
   $("stamp").hidden=snapshots&&!cloud;
   $("stamp").textContent=date?shortTime(date)+(cloud?" 已更新":" 已同步"):"尚未同步";
   if (!cloud) renderSyncStatus();
+  liveStatus(model);
   renderRefresh();
   $("heading").textContent=page==="mine"?$("branchLabel").textContent:pages[page];
   $("filter").hidden=page!=="mine" || snapshots;
@@ -635,7 +657,13 @@ function renderList() {
     if (rows.length) html=section("同事正在开发的功能","users",rows,rows.map(branchRow).join(""));
   }
   if (page==="overview") html+=snapshotList("");
-  $("content").innerHTML=html||empty(query?"没有找到符合条件的功能":"暂无待处理内容");
+  const content=$("content"), next=html||empty(query?"没有找到符合条件的功能":"暂无待处理内容");
+  if (content.lastRender!==next || !content.firstChild) {
+    const before=content.scrollTop;
+    content.innerHTML=next;
+    content.lastRender=next;
+    content.scrollTop=before;
+  }
 }
 
 function getItem() {
@@ -836,7 +864,7 @@ function updateReq(id,fields,sessionBranch) {
       }
       if (accept(next)) toast("已保存");
     } catch (error) {if (project===model?.projectId) {render();report(error)}}
-    finally {saving--}
+    finally {saving--;if (pendingPush) schedulePush()}
   });
 }
 
@@ -850,7 +878,7 @@ async function deleteReq(r) {
     for (const field of Object.keys(r)) drafts.delete(draftKey("req",r.id,field,project));
     if (accept(next)) toast("需求已删除");
   } catch (error) {if (project===model?.projectId) report(error)}
-  finally {saving--}
+  finally {saving--;if (pendingPush) schedulePush()}
 }
 
 function kickoff(r) {
@@ -881,7 +909,7 @@ async function save(kind,key,field,value) {
     if (drafts.get(id)===value) drafts.delete(id);
     if (accept(next)) toast("已保存");
   } catch (error) {if (project===model?.projectId) {render();report(error)}}
-  finally {saving--}
+  finally {saving--;if (pendingPush) schedulePush()}
 }
 function renderRefresh() {
   const busy=refreshing.has(model?.projectId);
@@ -900,34 +928,48 @@ async function refresh(remote=true) {
   finally {
     refreshing.delete(project);
     renderRefresh();
+    if (pendingPush) schedulePush();
   }
 }
 
 async function poll() {
   const id=model?.projectId;
-  const busy=()=>switching || saving || refreshing.has(id) || editing() || id!==model?.projectId ||
+  const busy=()=>signingOut || switching || saving || refreshing.has(id) || editing() || id!==model?.projectId ||
+    document.activeElement?.matches("input:not([type=checkbox]),textarea,[contenteditable=true]") ||
     !$("login").hidden || document.querySelector("dialog[open]");
   if (polling || busy() || browserAttempt) return;
-  polling=true;
+  let finish;
+  polling=new Promise(resolve=>{ finish=resolve });
+  const pushed=pendingPush;
+  pendingPush=false;
   try {
     if (!model) {
       await startSession();
       return;
     }
     const health=await api("health");
-    if (busy()) return;
+    if (busy()) { pendingPush=true;return }
     const versions=health.projectTokens;
-    if (health.defaultProjectId!==catalog.defaultProjectId || Object.keys(versions).length!==catalog.projects.length ||
+    if (pushed || !eventReady || health.defaultProjectId!==catalog.defaultProjectId || Object.keys(versions).length!==catalog.projects.length ||
         catalog.projects.some(p=>!Object.hasOwn(versions,p.id))) {
       const projects=await api("projects");
-      if (busy()) return;
-      await switchProject(id,projects);
+      if (busy()) { pendingPush=true;return }
+      if (JSON.stringify(projects)!==JSON.stringify(catalog)) await switchProject(id,projects);
       if (busy()) return;
     }
     if (!id) return;
-    if (versions[id]!==model.versionToken) {
+    if (versions[id]!==model.versionToken || pushed || !eventReady) {
       const next=await projectApi("state");
-      if (!busy() && accept(next)) toast("检测到外部更新，已自动刷新");
+      if (busy()) { pendingPush=true;return }
+      if (next.versionToken!==model.versionToken || next.repoAvailable!==model.repoAvailable) accept(next);
+      else {
+        if (!cloud) {
+          model.sync=next.sync;
+          renderSyncStatus();
+        }
+        liveStatus(next);
+        if ($("stamp").dataset.offline) renderSidebar();
+      }
     } else if ($("stamp").dataset.offline) {
       renderSidebar();
     }
@@ -937,13 +979,86 @@ async function poll() {
     $("stamp").dataset.offline="1";
     $("stamp").textContent="连接中断 · 正在重试";
     $("stamp").title=error.message;
-  } finally {polling=false}
+  } finally {
+    finish();
+    polling=null;
+    if (pendingPush && !busy()) schedulePush();
+  }
 }
 
-function setAuto() {
-  clearInterval(autoTimer);
-  localStorage.autoRefresh=String($("auto").checked);
-  if ($("auto").checked) autoTimer=setInterval(refresh,600000);
+function schedulePush() {
+  if (signingOut) return;
+  pendingPush=true;
+  if (!pushTimer) pushTimer=setTimeout(()=>{pushTimer=null;poll()},100);
+}
+document.addEventListener("close",()=>{if (pendingPush) schedulePush()},true);
+document.addEventListener("focusout",()=>{if (pendingPush) schedulePush()});
+window.addEventListener("focus",()=>{if (model) schedulePush()});
+
+function connectEvents() {
+  events?.close();
+  events=new EventSource("/api/events");
+  const receive=event=>{
+    const data=JSON.parse(event.data);
+    if (!model) return;
+    eventReady=true;
+    liveStatus(data);
+    if (event.type==="ready" || data.type==="project" || (!cloud && model?.sync?.authenticated && !realtime.connected))
+      schedulePush();
+  };
+  events.addEventListener("ready",receive);
+  events.addEventListener("update",receive);
+  events.onerror=()=>{
+    eventReady=false;
+    liveStatus();
+    if (events?.readyState===EventSource.CLOSED) {
+      setTimeout(()=>{ if (model && events?.readyState===EventSource.CLOSED) connectEvents() },5000);
+    }
+  };
+}
+
+function liveStatus(data={}) {
+  if (data.onlineDevices) {
+    online=data.onlineDevices;
+    if (model) model.onlineDevices=online;
+  }
+  if (data.realtime) {
+    realtime=data.realtime;
+    if (model) model.realtime=realtime;
+  }
+  const signed=cloud || model?.sync?.authenticated;
+  const active=eventReady && (cloud || realtime.connected);
+  const localOnly=!signed || (!cloud && model?.projectId && !model.sync?.projectSyncEnabled);
+  const label=$("liveStatus");
+  label.querySelector("span").textContent=localOnly?"仅本地实时监听":active?"实时同步中":"重连中";
+  label.querySelector(".dot").className="dot "+(active || (localOnly && realtime.active)?"ok":"warn");
+  const pill=$("onlinePill"), panel=$("onlineDevices");
+  pill.hidden=panel.hidden=!signed || !online.length;
+  pill.querySelector("span").textContent=online.length+" 台设备在线";
+  pill.title=online.map(d=>d.deviceName).join(" · ");
+  panel.innerHTML=online.map(d=>'<span><i class="dot ok"></i>'+e(d.deviceName)+'</span>').join("");
+  for (const row of $("devices").querySelectorAll("[data-device]"))
+    row.classList.toggle("online",online.some(d=>d.deviceId===row.dataset.device));
+}
+
+async function checkUpdate() {
+  const pill=$("updatePill");
+  try {
+    const result=await api("app/update-check");
+    pill.hidden=!result.updateAvailable;
+    if (pill.hidden) return;
+    pill.textContent="有新版本 v"+result.latestVersion+" · 一键更新";
+    pill.title=result.notes || pill.textContent;
+    pill.onclick=async()=>{
+      if (!result.canInstall || !desktop?.installUpdate)
+        return toast("请使用已安装的 Windows 桌面版和带 SHA-256 校验值的发布包更新。");
+      pill.disabled=true;
+      const label=pill.textContent;
+      pill.textContent="正在下载并校验…";
+      try { await desktop.installUpdate() }
+      catch (error) { report(error);pill.disabled=false;pill.textContent=label }
+    };
+  } catch { pill.hidden=true }
 }
 
 async function copy(text,label) {
@@ -1101,6 +1216,7 @@ function renderSyncStatus() {
 }
 
 async function refreshAfterLogin() {
+  checkUpdate();
   const current=model.projectId;
   await switchProject(current,await api("projects"));
   if (current!==model.projectId) return;
@@ -1335,7 +1451,7 @@ function privacyLabels() {
   }
 }
 
-function fillSync({sync,projects=[]}) {
+function fillSync({sync,projects=[],onlineDevices,realtime}) {
   syncDirty=false;
   const signed=cloud||sync.authenticated;
   const name=cloud?cloudUsername:sync.username;
@@ -1356,8 +1472,10 @@ function fillSync({sync,projects=[]}) {
   $("devicesPanel").open=$("importPanel").open=false;
   $("devices").replaceChildren();
   $("remoteProjects").replaceChildren();
-  if (cloud) return;
+  $("aiPanel").hidden=cloud;
+  if (cloud) { liveStatus();return }
   model.sync=sync;
+  liveStatus({onlineDevices,realtime});
   renderSyncStatus();
   if (!model.projectId) renderWelcome();
   if (!signed) dialogCredentials.fill(sync);
@@ -1383,6 +1501,11 @@ async function openSync() {
     const sync=settings.sync;
     const error=sync?.expired?"登录已失效，请重新登录":sync?.projectSyncEnabled && sync.enabled && sync.lastSyncError;
     syncMessage(error||"",true);
+    if (!cloud) {
+      $("aiHint").hidden=true;
+      localStorage.aiHintSeen="true";
+      api("ai/clients").then(renderClients).catch(()=>{ $("aiPanel").hidden=true });
+    }
     syncDialog.showModal();
     if (cloud) $("devicesPanel").open=true;
   } catch (error) {report(error)}
@@ -1408,7 +1531,7 @@ async function devices() {
   list.textContent="正在读取设备…";
   const data=await accountApi("devices");
   list.innerHTML=data.devices.map(d=>`<div class="remoteRow">
-    ${icon("screen")}<strong>${e(d.deviceName)}</strong>
+    ${icon("screen")}<strong data-device="${e(d.deviceId)}" class="${d.online?"online":""}">${e(d.deviceName)}</strong>
     <time>最近使用 ${e(new Date(d.lastSeenAt*1000).toLocaleDateString())}</time>
     ${d.current?'<small class="ok">当前设备</small>':`<button type="button" data-revoke="${e(d.id)}">移除</button>`}
     </div>`).join("")||"还没有已连接的桌面设备。";
@@ -1471,6 +1594,26 @@ $("passwordForm").onsubmit=async event=>{
   } finally { submit.disabled=false }
 };
 
+function renderClients({clients}) {
+  const installed=clients.filter(c=>c.installed);
+  $("aiPanel").hidden=cloud;
+  $("aiHint").hidden=cloud || !!localStorage.aiHintSeen || !installed.some(c=>!c.upToDate);
+  if (!$("aiHint").hidden && model?.projectId) localStorage.aiHintSeen="true";
+  $("aiClients").innerHTML=clients.map(c=>{
+    const label=c.upToDate?"已接入":!c.installed?"未检测到":c.connected?"更新接入":"一键接入";
+    return `<button type="button" data-client="${e(c.id)}" class="${c.upToDate?"linked":""}"
+      ${c.upToDate || !c.installed?"disabled":""}><strong>${e(c.name)}</strong><span>${label}</span></button>`;
+  }).join("");
+}
+$("aiClients").onclick=event=>{
+  const id=event.target.closest("button")?.dataset.client;
+  if (!id) return;
+  syncAction("正在更新本机配置…",async()=>{
+    renderClients(await api("ai/connect",{clients:[id]}));
+    syncMessage("已写入本机配置。重新打开 AI 客户端即可使用。");
+  });
+};
+$("onlinePill").onclick=$("liveStatus").onclick=$("aiHint").onclick=openSync;
 $("copyMcp").onclick=()=>syncAction("",async()=>{
   const result=await api("mcp-info");
   try {
@@ -1536,6 +1679,11 @@ function openProject(project=null) {
   if (projectDialog.open) return;
   projectBeingEdited=project;
   projectForm.reset();
+  $("discovery").hidden=true;
+  if (!project && !cloud) {
+    projectForm.elements.syncEnabled.checked=!!model.sync?.authenticated;
+    discoverProjects();
+  }
   $("projectHeading").textContent=project?(project.repoPath?"编辑项目":"绑定本机文件夹"):cloud?"新建项目":"添加项目";
   $("saveProject").textContent=project?"保存并刷新":$("projectHeading").textContent;
   for (const field of projectForm.querySelectorAll("[data-local] input")) field.disabled=cloud;
@@ -1553,6 +1701,28 @@ function openProject(project=null) {
   projectDialog.showModal();
   if (cloud) projectForm.elements.name.focus();
   else $("repoPath").focus();
+}
+
+async function discoverProjects() {
+  try {
+    const {projects}=await api("projects/discover");
+    if (!projectDialog.open || projectBeingEdited) return;
+    const paths=new Set(catalog.projects.map(p=>p.repoPath));
+    const buttons=projects.filter(p=>!paths.has(p.repoPath)).map(project=>{
+      const button=document.createElement("button");
+      button.type="button";
+      button.title=project.repoPath;
+      button.innerHTML=icon("folder")+e(project.name);
+      button.onclick=async()=>{
+        $("repoPath").value=project.repoPath;
+        await manageProject("detect");
+        if ($("projectError").hidden) projectForm.elements.name.value=project.name;
+      };
+      return button;
+    });
+    $("discoveredProjects").replaceChildren(...buttons);
+    $("discovery").hidden=!buttons.length;
+  } catch { /* Manual folder selection stays available. */ }
 }
 
 async function editProject(patch) {
@@ -1730,10 +1900,8 @@ async function copyExport(path,label) {
 $("copy").onclick=()=>page==="requirements"?copyExport("export-requirements","需求清单"):copyExport("export-summary","发布摘要");
 $("weekly").onclick=()=>copyExport("export-weekly","本周进度");
 $("refresh").onclick=()=>refresh();
-$("auto").onchange=setAuto;
 $("hide").onchange=$("search").oninput=()=>{selected=null;render()};
 theme(localStorage.theme!=="dark");
-$("auto").checked=localStorage.autoRefresh==="true";
-setAuto();
 poll();
-setInterval(poll,5000);
+setInterval(poll,15000);
+setInterval(()=>{ if (model && !cloud) checkUpdate() },900000);

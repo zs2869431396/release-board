@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import scanner
 from scanner import safe
 
+APP_VERSION = "3.0.0"
 ROOT = Path(__file__).resolve().parent
 
 
@@ -57,10 +58,16 @@ def exclusive(path, *, wait=True):
         if os.name == "nt":
             import msvcrt
             handle.seek(0)
-            try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise Busy("已有同步或保存任务正在进行。") from exc
+            # LK_LOCK sleeps a full second per collision, even for tiny SSE transactions.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if not wait or time.monotonic() >= deadline:
+                        raise Busy("已有同步或保存任务正在进行。") from exc
+                    time.sleep(.01)
         else:
             import fcntl
             try:
@@ -175,6 +182,12 @@ def validate_project_id(key):
     return key
 
 
+def validate_fingerprint(value):
+    if not isinstance(value, str) or (value and not re.fullmatch("[0-9a-fA-F]{64}", value)):
+        raise ValueError("仓库指纹无效。")
+    return value.lower()
+
+
 def normalize_config(config):
     if not isinstance(config, dict):
         raise ValueError("项目配置必须是 JSON 对象。")
@@ -203,6 +216,8 @@ def normalize_config(config):
         if key in ids:
             raise ValueError("项目 ID 无效或已被使用。")
         ids.add(key)
+        if "repoFingerprint" in item:
+            item["repoFingerprint"] = validate_fingerprint(item["repoFingerprint"])
         if type(item["syncEnabled"]) is not bool:
             raise ValueError("syncEnabled 必须为布尔值。")
         for field in ("name", "repoPath", "qaBranch", "mainBranch"):
@@ -251,7 +266,7 @@ def load_config(root=None):
     return normalize_config(config)
 
 
-def matching_projects(settings, path):
+def matching_projects(settings, path, *, by_origin=False):
     root, common = scanner.repository(path)
     matches = []
     for item in settings["projects"]:
@@ -268,6 +283,9 @@ def matching_projects(settings, path):
             continue
         if common == other:
             matches.append(item)
+    if not matches and by_origin and (fingerprint := scanner.repo_fingerprint(root)):
+        matches = [item for item in settings["projects"]
+                   if (item.get("repoFingerprint") or scanner.repo_fingerprint(item["repoPath"])) == fingerprint]
     return matches
 
 
@@ -275,7 +293,7 @@ def resolve_project(settings, project=None, repo_path=None):
     if not settings["projects"]:
         raise ValueError(NO_PROJECTS)
     if repo_path is not None:
-        matches = matching_projects(settings, repo_path)
+        matches = matching_projects(settings, repo_path, by_origin=True)
         if len(matches) != 1 or (project is not None and matches[0]["id"] != project):
             raise ValueError("仓库未匹配到唯一项目，或与指定项目不一致。")
         return matches[0]
@@ -289,7 +307,8 @@ def resolve_project(settings, project=None, repo_path=None):
 def public_project(item):
     # Azure resource details and Obsidian destinations stay in the local config.
     fields = ("id", "name", "repoPath", "qaBranch", "mainBranch", "syncEnabled")
-    return dict({k: item[k] for k in fields}, ownerAuthors=item.get("ownerAuthors", []))
+    return dict({k: item[k] for k in fields}, ownerAuthors=item.get("ownerAuthors", []),
+                repoFingerprint=item.get("repoFingerprint", ""))
 
 
 def project_list(settings):
@@ -304,12 +323,14 @@ def add_project(root, options):
         raise ValueError("请提供仓库路径。")
     if options["repoPath"] == "":
         key = validate_project_id(options.get("id"))
-        item = dict(id=key, name=key, repoPath="", qaBranch="origin/qa", mainBranch="origin/main")
+        item = dict(id=key, name=key, repoPath="", repoFingerprint="", qaBranch="origin/qa", mainBranch="origin/main")
     else:
         item = scanner.detect_project(options["repoPath"])
     item["syncEnabled"] = False
     if options.keys() - item.keys() or any(options.get(k) for k in (*DOC_FIELDS, "azure")):
         raise ValueError("请在本地配置文件中设置 Obsidian 路径和 Azure 信息。")
+    if "repoFingerprint" in options and item["repoPath"] and options["repoFingerprint"] != item["repoFingerprint"]:
+        raise ValueError("仓库指纹与本机不符。")
     item.update({k: v for k, v in options.items() if k != "repoPath"})
     root = Path(root)
     with exclusive(root / ".config.lock"):
@@ -326,7 +347,7 @@ def add_project(root, options):
     return item
 
 
-def update_project(root, options):
+def update_project(root, options, *, expected=None):
     """Validate and scan the proposed checkout before committing a change to an existing ID."""
     key = validate_project_id(options.get("id"))
     changes = {k: v for k, v in options.items() if k != "id"}
@@ -336,9 +357,14 @@ def update_project(root, options):
     before = load_config(root)
     settings = normalize_config(before)
     item = resolve_project(settings, key)
+    if expected is not None and item != expected:
+        raise Busy("项目设置已更改。")
     if "repoPath" in changes:
         detected = scanner.detect_project(changes["repoPath"])
+        if expected and expected.get("repoFingerprint") and expected["repoFingerprint"] != detected["repoFingerprint"]:
+            raise Busy("仓库已更改。")
         changes["repoPath"] = detected["repoPath"]
+        changes["repoFingerprint"] = detected["repoFingerprint"]
         if item["repoPath"] != changes["repoPath"]:
             if any(p["id"] != key for p in matching_projects(settings, changes["repoPath"])):
                 raise ValueError("该仓库或其工作树已配置项目。")
@@ -356,6 +382,42 @@ def update_project(root, options):
         if result:
             board._save_scan(*result)
     return board
+
+
+def auto_bind_projects(root):
+    """Return freshly scanned boards. Callers publish them through the usual opt-in path."""
+    settings = load_config(root)
+    pending = [p for p in settings["projects"] if not p["repoPath"]]
+    if not pending:
+        return []
+    candidates = scanner.discover_t3_projects()
+
+    def normalized(name):
+        return re.sub(r"[-_\s]", "", name.casefold())
+
+    bound = []
+    # Reserve exact origins before considering legacy names. Never guess between clones.
+    for project in sorted(pending, key=lambda p: not p.get("repoFingerprint")):
+        fingerprint = project.get("repoFingerprint")
+        if fingerprint:
+            matches = [c for c in candidates if c["repoFingerprint"] == fingerprint]
+        else:
+            name = normalized(project["name"])
+            if not name:
+                continue
+            matches = [c for c in candidates if normalized(c["name"]) == name]
+            if not matches:
+                matches = [c for c in candidates if (other := normalized(c["name"]))
+                           and (other.startswith(name) or name.startswith(other))]
+        if len(matches) != 1:
+            continue
+        try:
+            board = update_project(root, dict(id=project["id"], repoPath=matches[0]["repoPath"]),
+                                   expected=project)
+            bound.append(board)
+        except (ValueError, Busy, scanner.ScanError, OSError):
+            continue
+    return bound
 
 
 def remove_project(root, project):
@@ -733,8 +795,10 @@ class Board:
         self._initialize(state)
         return state
 
-    def _save(self, state):
+    def _save(self, state, *, synced=False):
         state["versionToken"] = str(max(time.time_ns(), int(state["versionToken"]) + 1))
+        if synced:
+            state["syncedVersionToken"] = state["versionToken"]
         model = self.model(state)
         documents = [(path, renderer(model, markdown=True)) for path, renderer in
                      ((self.memo, render), (self.requirements_doc, render_requirements)) if path]
@@ -749,11 +813,11 @@ class Board:
             raise OSError("看板已保存，" + "、".join(failed) + " 写入失败。请检查文件权限并重试同步。")
         return model
 
-    def save_synced_state(self, state, server_time):
+    def save_synced_state(self, state, server_time, *, remote_version=None, synced=True):
         """Commit under the caller's state lock, using this checkout's display and export settings."""
         self._initialize(state)
-        state.update(lastSyncedAt=server_time, lastSyncError=None)
-        self._save(state)
+        state.update(lastSyncedAt=server_time, lastSyncError=None, remoteVersionToken=remote_version)
+        self._save(state, synced=synced)
 
     def record_sync_error(self, message):
         with exclusive(self.state_lock):
@@ -809,6 +873,24 @@ class Board:
             if scanned or (device and state.get("liveT3Sessions")):
                 merge_scanned_sessions(state, scanned, device)
             return self._save(state)
+
+    def refresh_sessions(self):
+        """Merge the local projection without fetching refs, scanning Git history or querying Azure."""
+        if not self.config["repoPath"]:
+            return self.model()
+        with exclusive(self.sync_lock, wait=False):
+            scanned = scanner.scan_t3_sessions(self.config["repoPath"])
+            device = self._scan_device() if scanned else self.device()
+            with exclusive(self.state_lock):
+                state = self.read()
+                if not scanned and not (device and state.get("liveT3Sessions")):
+                    return self.model(state)
+                previous = (state["recentSessions"], state.get("liveT3Sessions", []))
+                merge_scanned_sessions(state, scanned, device)
+                if previous == (state["recentSessions"], state["liveT3Sessions"]):
+                    return self.model(state)
+                state["sessionsScannedAt"] = scanner.now()
+                return self._save(state)
 
     def sync_sessions(self, sessions, *, device_name=None, environment_id=None):
         with exclusive(self.state_lock):

@@ -93,7 +93,9 @@
         <button id="syncSettings" data-icon="cloud">云同步<span id="syncStatus"></span></button>
         <button id="refresh" class="outlined" data-icon="refresh">刷新本地仓库</button>
         <div id="stamp">正在读取…</div>
-        <label class="timer">每 10 分钟刷新<input id="auto" type="checkbox" role="switch"><span></span></label>
+        <button id="liveStatus" aria-haspopup="dialog"><i class="dot"></i><span>正在连接</span></button>
+        <button id="aiHint" class="sideChip" data-icon="next" hidden>一键接入本机 AI</button>
+        <button id="updatePill" class="sideChip" hidden></button>
         <button id="theme"></button>
         <div id="cloudUsername" class="identity" hidden></div>
         <button id="accountSettings" data-icon="key" hidden>账号与安全</button>
@@ -154,6 +156,7 @@
           <div class="pageTitle">
             <h1 id="heading">一屏总览</h1>
             <button id="editProject" data-icon="edit" aria-label="编辑当前项目" title="编辑当前项目" hidden></button>
+            <button id="onlinePill" aria-haspopup="dialog" hidden><i class="dot ok"></i><span></span></button>
           </div>
           <div id="unbound" hidden>
             <small>云端同步项目（未绑定本地仓库）</small>
@@ -182,6 +185,10 @@
         <h2 id="projectHeading">添加项目</h2>
         <button type="button" aria-label="关闭" data-icon="close" id="closeProject"></button>
       </div>
+      <section id="discovery" data-local hidden>
+        <h3>来自本机 T3 Code</h3>
+        <div id="discoveredProjects"></div>
+      </section>
       <div data-local>
         <label class="label" for="repoPath">本地仓库路径</label>
         <div class="pathRow">
@@ -265,6 +272,7 @@
         <button type="button" id="changePassword">修改密码</button>
         <button type="button" id="signOut">退出登录</button>
       </div>
+      <div id="onlineDevices" hidden></div>
       <label id="deviceLabel"><span class="label">本机设备名称</span>
         <input id="deviceName" maxlength="128" autocomplete="off" placeholder="默认使用本机名称">
       </label>
@@ -284,6 +292,10 @@
         <summary data-icon="right">已连接的设备</summary>
         <div id="devices"></div>
       </details>
+      <section id="aiPanel" hidden>
+        <h3>一键接入本机 AI</h3>
+        <div id="aiClients"></div>
+      </section>
       <p id="syncMessage" role="status" hidden></p>
       <div class="dialogActions" id="syncActions">
         <button type="button" id="copyMcp" data-icon="copy">复制 AI 接入指令</button>

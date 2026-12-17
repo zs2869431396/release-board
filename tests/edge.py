@@ -135,7 +135,9 @@ def edge(profile):
                 page.call("Emulation.setDeviceMetricsOverride", width=1140, height=840, deviceScaleFactor=1,
                           mobile=False)
                 page.call("Emulation.setFocusEmulationEnabled", enabled=True)
-                with patch.dict(os.environ, T3_USERDATA_DIR=str(profile.parent / "t3")):
+                with (patch.dict(os.environ, T3_USERDATA_DIR=str(profile.parent / "t3"),
+                                 RELEASE_BOARD_AI_HOME=str(profile.parent / "clients")),
+                      patch("updater.github_release", return_value=None)):
                     yield page
             finally:
                 try:

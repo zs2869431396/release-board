@@ -18,7 +18,7 @@ $stage = Join-Path $desktop '.stage'
 $packaged = Join-Path $desktop 'dist\win-unpacked\resources'
 $files = @(
     'server.py', 'state_store.py', 'scanner.py', 'sync_engine.py', 'sync_server.py',
-    'board_cli.py', 'mcp_server.py', 'LICENSE', 'assets/app.ico',
+    'board_cli.py', 'mcp_server.py', 'ai_connect.py', 'updater.py', 'LICENSE', 'assets/app.ico',
     'static/index.html', 'static/board.css', 'static/board.js'
 )
 # Keep public builds generic even if a developer has local defaults.

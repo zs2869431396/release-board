@@ -3,6 +3,8 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell, Tray } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs');
+const { randomBytes } = require('node:crypto');
+const updateKey = randomBytes(32).toString('hex');
 const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -52,6 +54,8 @@ async function startBackend(dir) {
     PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1'
   };
   delete env.ELECTRON_RUN_AS_NODE;
+  env.RELEASE_BOARD_UPDATE_KEY = updateKey;
+  env.RELEASE_BOARD_APP_EXE = app.isPackaged && process.platform === 'win32' ? process.execPath : '';
   const child = backend = spawn(python, [path.join(backendDir, 'server.py')], {
     cwd: backendDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env
   });
@@ -160,6 +164,17 @@ function setupBridge(origin) {
     return result.canceled ? null : result.filePaths[0];
   });
   handle('shell:openExternal', openExternal);
+  handle('app:installUpdate', async () => {
+    if (!app.isPackaged || !alive(backend)) throw new Error('请使用已安装的桌面版更新。');
+    const response = await fetch(origin + '/api/app/update-install', {
+      method: 'POST', redirect: 'error', body: '{}',
+      headers: { 'Content-Type': 'application/json', 'X-Board-Update': updateKey }
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || '更新失败。');
+    app.quit();
+    return true;
+  });
   handle('app:getInfo', () => ({ name: app.getName(), version: app.getVersion(), electron: process.versions.electron }));
 }
 

@@ -89,7 +89,7 @@ def controls(page, screenshots):
             requests.append((path, status))
             if status >= 400:
                 errors.append((path, status))
-        elif method == "Network.loadingFailed":
+        elif method == "Network.loadingFailed" and not (params.get("canceled") and params.get("type") == "EventSource"):
             errors.append(params["errorText"])
         elif method == "Runtime.exceptionThrown" or (method == "Runtime.consoleAPICalled" and params["type"] == "error"):
             errors.append(method)
@@ -141,7 +141,8 @@ def controls(page, screenshots):
         vertical = js("""['#login','#loginForm','#welcomeCloud','#syncDialog','#passwordDialog','#authorization',
           '.waiting','.onboarding main','.browserWait'].filter(s=>
             visible(s) && one(s).scrollHeight>one(s).clientHeight)""")
-        assert not overflow and not vertical and not errors, (name, overflow, vertical, errors)
+        assert not overflow and not vertical and not errors, (name, overflow, vertical, errors,
+            js("[...one('#syncForm').children].filter(x=>x.clientHeight).map(x=>[x.id,x.clientHeight])"))
         assert js("""[...document.querySelectorAll('.sessionRow,#toggleSessions,#bindProject')].every(el=>
           el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth)""")
         clipped = js("""[...document.querySelectorAll(

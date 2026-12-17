@@ -527,8 +527,39 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   .sessionRow time,.sessionAgent {font-size:11.5px}
   .sessionBranch,.sessionRow .devicePill {padding-inline:5px}
 }
+#liveStatus {font-size:12px;color:var(--body);justify-content:flex-start;padding:4px 9px;gap:9px}
+#liveStatus .ok,#onlinePill .dot {box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 10%,transparent)}
+#onlinePill,#onlineDevices span {display:inline-flex;align-items:center;gap:7px;font-size:11.5px;
+  color:var(--green);background:color-mix(in srgb,var(--green) 8%,transparent);padding:4px 10px;border-radius:20px}
+#onlinePill:hover {box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--green) 30%,transparent)}
+#onlineDevices,#discoveredProjects {display:flex;flex-wrap:wrap;gap:6px;max-height:84px;overflow:auto}
+#onlineDevices span {overflow-wrap:anywhere;max-width:100%}
+#devices strong.online:before {content:"";display:inline-block;width:6px;height:6px;background:var(--green);
+  border-radius:50%;margin:0 6px 2px 0}
+.sideChip {padding:7px 4px;color:var(--blue);background:var(--selected);font-weight:550;font-size:11.5px;border-radius:9px}
+.sideChip:hover,#discoveredProjects button:hover {box-shadow:inset 0 0 0 1px var(--blue);color:var(--blue)}
+#aiHint {background:transparent;color:var(--muted);font-weight:400;justify-content:flex-start;padding-inline:6px}
+#aiPanel {padding:12px;background:var(--intro);border-radius:10px}
+#aiClients {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:8px}
+#aiClients button {border:1px solid var(--border);background:var(--surface);padding:8px 7px;gap:6px;
+  font-size:12px;color:var(--blue);box-shadow:var(--shadow)}
+#aiClients button:not(:disabled):hover {border-color:var(--blue)}
+#aiClients button:disabled {color:var(--faint);cursor:default}
+#aiClients button.linked {color:var(--green);opacity:1}
+#aiClients strong {color:var(--ink);font-weight:550}
+#aiClients span {font-size:11px}
+#discovery h3 {font-size:12px;color:var(--muted);font-weight:500;margin-bottom:7px}
+#discoveredProjects button {font-size:12px;color:var(--blue);background:var(--intro);padding:6px 10px;
+  white-space:normal;overflow-wrap:anywhere;text-align:left;max-width:100%}
+#discoveredProjects svg {width:14px;height:14px}
+@media(max-width:580px) {
+  #aiClients button {flex-direction:column;gap:2px;padding:7px 2px;font-size:11.5px}
+  #onlinePill {font-size:11px;padding-inline:7px}
+}
 #syncDialog {width:min(550px,94vw)}
-#syncForm {gap:15px}
+#syncForm {gap:12px;padding-block:18px}
+#syncForm:has(#devicesPanel[open]) {gap:9px}
+#syncForm:has(#devicesPanel[open]) #aiPanel {padding-block:8px}
 #syncForm h3,#syncForm summary {font-size:13px;font-weight:600;color:var(--body)}
 #syncForm .pair {grid-template-columns:repeat(2,minmax(0,1fr))}
 #syncForm :is(input:not([type=checkbox]),.outlined) {background:var(--bg)}
@@ -610,11 +641,28 @@ dialog form :is(input,select,textarea):focus,#loginForm input:focus,#connectForm
   .foot {gap:3px}
   #projectForm {gap:10px;padding-block:14px}
   #projectForm .label {margin-bottom:4px}
-  #syncForm {gap:9px;padding-block:12px}
+  #syncForm,#syncForm:has(#devicesPanel[open]) {gap:6px;padding-block:9px}
+  #syncForm:has(#devicesPanel[open]) #aiPanel {padding-block:4px}
+  #syncForm:has(#devicesPanel[open]) #deviceLabel {display:flex;align-items:center;gap:10px}
+  #syncForm:has(#devicesPanel[open]) #deviceLabel span {white-space:nowrap}
+  #syncForm:has(#devicesPanel[open]) #accountAvatar {width:28px;height:28px}
+  #syncForm:has(#devicesPanel[open]) #accountHeader {padding-block:4px}
+  #syncForm:has(#devicesPanel[open]) #syncProjects {margin-top:1px}
+  #syncForm #aiPanel {display:flex;align-items:center;padding:5px;gap:6px}
+  #syncForm #aiPanel h3 {font-size:11px}
+  #syncForm #aiClients {flex:1;margin:0;gap:4px}
+  #syncForm #aiClients button {font-size:11px;padding:4px 2px;gap:4px}
+  #syncForm #aiClients span {font-size:10px}
+  #syncForm #onlineDevices {max-height:24px}
+  #syncForm #onlineDevices span {padding-block:3px}
+  #syncForm #syncProjects {max-height:64px}
+  #syncForm #devices {max-height:64px;margin-top:0;overflow:auto}
+  .foot {gap:4px}
   #syncForm .label {margin-bottom:3px}
   #syncForm .credentialFields,#dialogLogin {gap:8px}
   #syncFields .passwordFields {grid-template-columns:repeat(2,minmax(0,1fr))}
-  #syncFields .passwordFields:has([name=confirmation]:required) label:first-child {grid-column:1/-1}
+  #syncFields .passwordFields:has([name=confirmation]:required) {grid-template-columns:repeat(3,minmax(0,1fr))}
+  #syncFields .passwordFields:has([name=confirmation]:required) input {padding-right:5px}
   #syncFields:has([name=confirmation]:required) input {font-size:12px}
   #syncForm .dialogActions {padding-top:9px}
   #syncForm #accountHeader {padding:7px 10px}

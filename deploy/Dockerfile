@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
 
 RUN groupadd --system board && useradd --system --gid board board \
     && mkdir -p /var/lib/board && chown board:board /var/lib/board
-COPY server.py sync_server.py sync_engine.py state_store.py scanner.py ./
+COPY server.py sync_server.py sync_engine.py state_store.py scanner.py ai_connect.py updater.py ./
 COPY static/ static/
 COPY assets/ assets/
 

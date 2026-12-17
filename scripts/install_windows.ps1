@@ -13,7 +13,7 @@ function Get-ReleaseBoardFiles {
     @(
         'install.cmd', 'launch.ps1', 'launch.vbs', 'install_shortcut.ps1',
         'server.py', 'sync_server.py', 'sync_engine.py', 'state_store.py', 'scanner.py',
-        'board_cli.py', 'mcp_server.py', 'config.example.json', 'LICENSE', 'README.md',
+        'board_cli.py', 'mcp_server.py', 'ai_connect.py', 'updater.py', 'config.example.json', 'LICENSE', 'README.md',
         'static/index.html', 'static/board.css', 'static/board.js', 'assets/app.ico',
         'scripts/install_windows.ps1', 'deploy/Dockerfile', 'deploy/docker-compose.example.yml'
     )
